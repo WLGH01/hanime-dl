@@ -3,7 +3,7 @@
 // @name:en      hanime1.me Batch Downloader
 // @name:zh-CN   hanime1.me 批量下载工具
 // @namespace    hanime1-batch-dl
-// @version      1.4.7
+// @version      1.5.0
 // @description  视频批量下载：本页批量勾选/全选、当前作者全部下载、系列(playlist)全部下载、下载当前视频；支持 aria2 RPC（http/socks 代理）、重命名规则按 / 自动建子目录、推送限速、右侧贴边工具栏；任务队列跨页续传；批量完成后自动打包导出 Emby 元数据 zip（NFO+封面+横幅，按重命名目录结构）；实验性：推送到 MediaCenter API（直链+元数据）
 // @description:en  Batch download videos from hanime1.me: batch check/select-all, download current author's full uploads, download entire series, download current video; aria2 RPC (http/socks proxy), rename rules with sub-directories, push throttling, cross-page resume, Emby NFO metadata zip export; experimental: push download links + metadata to MediaCenter API
 // @author       WorkBuddy
@@ -213,9 +213,43 @@
         return status === 403 || status === 429 || status === 503;
     }
 
+    /* ================================================================
+     *  页面卸载保护 & 活跃请求追踪（跨页续传防误判失败）
+     *  页面点击链接或刷新时，浏览器会中止在途 GM_xmlhttpRequest，
+     *  触发 onabort/onerror；若此时把在途任务写入 done/fail 或清空队列，
+     *  下个页面就无法续传。通过 unloading 标志 + pagehide 主动释放锁与中止请求，
+     *  确保中断的任务保持未完成状态，下个页面自动无缝接续。
+     * ================================================================ */
+    var activeXhrs = [];
+    var unloading = false;
+    var unloadResetTimer = null;
+
+    function makeAbortError() {
+        var err = new Error('页面跳转中断');
+        err.aborted = true;
+        return err;
+    }
+    function trackXhr(h) {
+        if (h && typeof h.abort === 'function') activeXhrs.push(h);
+    }
+    function untrackXhr(h) {
+        if (!h) return;
+        var idx = activeXhrs.indexOf(h);
+        if (idx >= 0) activeXhrs.splice(idx, 1);
+    }
+    function abortAllXhrs() {
+        var list = activeXhrs.slice();
+        activeXhrs.length = 0;
+        list.forEach(function (h) {
+            try { h.abort(); } catch (e) {}
+        });
+    }
+
     function gmFetch(url) {
         return new Promise(function (resolve, reject) {
-            GM_xmlhttpRequest({
+            if (unloading) { reject(makeAbortError()); return; }
+            var handle = null;
+            handle = GM_xmlhttpRequest({
                 method: 'GET',
                 url: url,
                 headers: {
@@ -224,6 +258,8 @@
                 },
                 timeout: 30000,
                 onload: function (res) {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
                     var body = res.responseText || '';
                     var httpOk = res.status >= 200 && res.status < 400;
                     var blocked = looksLikeCfBlock(res.status, body);
@@ -236,28 +272,69 @@
                     err.url = url;
                     reject(err);
                 },
-                onerror: function (e) { reject(new Error('网络错误: ' + (e && e.error || url))); },
-                ontimeout: function () { reject(new Error('超时: ' + url)); }
+                onerror: function (e) {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
+                    var err = new Error('网络错误: ' + (e && e.error || url));
+                    err.transient = true;
+                    reject(err);
+                },
+                ontimeout: function () {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
+                    var err = new Error('超时: ' + url);
+                    err.transient = true;
+                    reject(err);
+                },
+                onabort: function () {
+                    untrackXhr(handle);
+                    reject(makeAbortError());
+                }
             });
+            trackXhr(handle);
         });
+    }
+
+    // 临时网络抖动/5xx 自动重试（不重试页面跳转中断与 Cloudflare 风控拦截）
+    function gmFetchWithRetry(url, maxRetries) {
+        var tries = maxRetries != null ? maxRetries : 2;
+        function attempt(left) {
+            return gmFetch(url).catch(function (e) {
+                if (unloading || queueStopFlag || (e && (e.aborted || e.blocked))) throw e;
+                var canRetry = left > 0 && (
+                    (e && e.transient) ||
+                    (e && e.status >= 500 && e.status < 600)
+                );
+                if (!canRetry) throw e;
+                return delay(1500).then(function () {
+                    if (unloading || queueStopFlag) throw makeAbortError();
+                    return attempt(left - 1);
+                });
+            });
+        }
+        return attempt(tries);
     }
 
     function aria2Rpc(method, params, rpcUrlOverride) {
         var rpcUrl = rpcUrlOverride || cfg.aria2Rpc;
         return new Promise(function (resolve, reject) {
+            if (unloading) { reject(makeAbortError()); return; }
             var body = JSON.stringify({
                 jsonrpc: '2.0',
                 id: 'h1dl_' + Date.now(),
                 method: method,
                 params: params
             });
-            GM_xmlhttpRequest({
+            var handle = null;
+            handle = GM_xmlhttpRequest({
                 method: 'POST',
                 url: rpcUrl,
                 headers: { 'Content-Type': 'application/json' },
                 data: body,
                 timeout: 15000,
                 onload: function (res) {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
                     try {
                         var json = JSON.parse(res.responseText);
                         if (json.error) reject(new Error('aria2: ' + json.error.message));
@@ -266,9 +343,22 @@
                         reject(new Error('aria2 响应解析失败(HTTP ' + res.status + ')，请检查 RPC 地址'));
                     }
                 },
-                onerror: function () { reject(new Error('无法连接 aria2 RPC: ' + rpcUrl)); },
-                ontimeout: function () { reject(new Error('aria2 RPC 超时: ' + rpcUrl)); }
+                onerror: function () {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
+                    reject(new Error('无法连接 aria2 RPC: ' + rpcUrl));
+                },
+                ontimeout: function () {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
+                    reject(new Error('aria2 RPC 超时: ' + rpcUrl));
+                },
+                onabort: function () {
+                    untrackXhr(handle);
+                    reject(makeAbortError());
+                }
             });
+            trackXhr(handle);
         });
     }
 
@@ -288,7 +378,9 @@
     function mcRequest(url, opts) {
         opts = opts || {};
         return new Promise(function (resolve, reject) {
-            GM_xmlhttpRequest({
+            if (unloading) { reject(makeAbortError()); return; }
+            var handle = null;
+            handle = GM_xmlhttpRequest({
                 method: opts.method || 'GET',
                 url: url,
                 headers: {
@@ -298,6 +390,8 @@
                 data: opts.data ? JSON.stringify(opts.data) : undefined,
                 timeout: opts.timeout || 45000,
                 onload: function (res) {
+                    untrackXhr(handle);
+                    if (unloading) { reject(makeAbortError()); return; }
                     var body = null;
                     try { body = JSON.parse(res.responseText); } catch (e) { /* 非 JSON 响应 */ }
                     if (res.status >= 200 && res.status < 300) resolve({ status: res.status, body: body });
@@ -307,9 +401,11 @@
                         reject(err);
                     }
                 },
-                onerror: function () { reject(new Error('无法连接 MediaCenter: ' + url)); },
-                ontimeout: function () { reject(new Error('MediaCenter 请求超时: ' + url)); }
+                onerror: function () { untrackXhr(handle); if (unloading) { reject(makeAbortError()); return; } reject(new Error('无法连接 MediaCenter: ' + url)); },
+                ontimeout: function () { untrackXhr(handle); if (unloading) { reject(makeAbortError()); return; } reject(new Error('MediaCenter 请求超时: ' + url)); },
+                onabort: function () { untrackXhr(handle); reject(makeAbortError()); }
             });
+            trackXhr(handle);
         });
     }
 
@@ -360,22 +456,129 @@
         });
     }
 
-    // 推送 aria2 下载任务并等待下载完成：addUri → 轮询 tellStatus 直到 complete → 返回文件字节数
-    // - addUri 报「文件已存在/任务已存在」：跳过下载（返回 skipped），仍登记
-    function aria2Push(picked, options) {
-        return aria2Rpc('aria2.addUri', ['token:' + cfg.aria2Secret, [picked.url], options])
-            .then(function (gid) {
-                log('⏳ aria2 开始下载: ' + (options.out || picked.url) + '（gid=' + gid + '），完成后自动登记 MediaCenter');
-                return waitAria2Complete(gid).then(function (st) {
-                    return { gid: gid, fileSize: parseInt(st.totalLength, 10) || 0 };
-                });
-            })
-            .catch(function (e) {
-                if (/already exists|is being downloaded/i.test(e.message || '')) {
-                    return { skipped: true, fileSize: 0 };
+    // 持久化 aria2 任务 GID（MediaCenter 模式跨页刷新后直接重新接管在途下载，避免重下或误跳过）
+    var GID_MAP_KEY = 'h1dl_gids';
+    function loadGidMap() {
+        try { var s = GM_getValue(GID_MAP_KEY, null); return s ? JSON.parse(s) : {}; } catch (e) { return {}; }
+    }
+    function getSavedGid(videoId) {
+        if (!videoId) return '';
+        return loadGidMap()[String(videoId)] || '';
+    }
+    function saveGid(videoId, gid) {
+        if (!videoId || !gid) return;
+        var map = loadGidMap();
+        map[String(videoId)] = String(gid);
+        GM_setValue(GID_MAP_KEY, JSON.stringify(map));
+    }
+    function clearSavedGid(videoId) {
+        if (!videoId) return;
+        var map = loadGidMap();
+        if (String(videoId) in map) {
+            delete map[String(videoId)];
+            GM_setValue(GID_MAP_KEY, JSON.stringify(map));
+        }
+    }
+
+    // 在 aria2 当前活跃/等待任务中按目标路径查找是否已有同文件任务（防止旧会话或刷新后重复 addUri）
+    function findExistingAria2Task(targetPath) {
+        if (!targetPath) return Promise.resolve(null);
+        var norm = String(targetPath).replace(/\\/g, '/').replace(/\/+/g, '/');
+        function matchList(list) {
+            if (!Array.isArray(list)) return null;
+            for (var i = 0; i < list.length; i++) {
+                var files = list[i] && list[i].files;
+                if (!Array.isArray(files)) continue;
+                for (var j = 0; j < files.length; j++) {
+                    var p = String(files[j].path || '').replace(/\\/g, '/').replace(/\/+/g, '/');
+                    if (p === norm) return list[i];
                 }
-                throw e;
+            }
+            return null;
+        }
+        return aria2Rpc('aria2.tellActive', ['token:' + cfg.aria2Secret, ['gid', 'status', 'totalLength', 'files']])
+            .then(function (active) {
+                var hit = matchList(active);
+                if (hit) return hit;
+                return aria2Rpc('aria2.tellWaiting', ['token:' + cfg.aria2Secret, 0, 100, ['gid', 'status', 'totalLength', 'files']])
+                    .then(matchList);
+            })
+            .catch(function () { return null; });
+    }
+
+    // 推送 aria2 下载任务并等待下载完成：
+    // 1) 若之前跨页前已保存同视频 gid 且 aria2 任务仍在运行/已完成，直接重新接管原 gid（不重新下载）
+    // 2) 若 aria2 活跃/等待队列中已有同路径任务，直接接管其 gid（不重复启动下载）
+    // 3) 否则 addUri → 持久化 gid → 轮询 tellStatus 直到 complete → 返回文件字节数
+    // 4) 若 aria2 报「文件已存在 / 无 .aria2 控制文件（说明已下载完成）」：跳过下载（返回 skipped），仍继续登记 MediaCenter
+    function aria2Push(picked, options, videoId, targetPath) {
+        var FILE_EXISTS_RE = /already exists|is being downloaded|exists,\s*but a control file/i;
+
+        function attachByStatus(st, gid) {
+            if (st.status === 'complete') {
+                clearSavedGid(videoId);
+                return Promise.resolve({ gid: gid, fileSize: parseInt(st.totalLength, 10) || 0, reattached: true });
+            }
+            if (st.status === 'active' || st.status === 'waiting' || st.status === 'paused') {
+                saveGid(videoId, gid);
+                log('↻ 重新接管进行中的 aria2 任务: ' + (options.out || picked.url) + '（gid=' + gid + '），无需重新下载');
+                return waitAria2Complete(gid).then(function (doneSt) {
+                    clearSavedGid(videoId);
+                    return { gid: gid, fileSize: parseInt(doneSt.totalLength, 10) || 0, reattached: true };
+                }).catch(function (e) {
+                    if (!unloading && !(e && e.aborted)) clearSavedGid(videoId);
+                    if (FILE_EXISTS_RE.test(e && e.message || '')) return { skipped: true, fileSize: 0 };
+                    throw e;
+                });
+            }
+            return null;
+        }
+
+        function attachOrAdd() {
+            var oldGid = getSavedGid(videoId);
+            var checkSaved = oldGid
+                ? aria2Rpc('aria2.tellStatus', ['token:' + cfg.aria2Secret, oldGid])
+                    .then(function (st) { return attachByStatus(st, oldGid); })
+                    .catch(function (e) {
+                        if (unloading || (e && e.aborted)) throw e;
+                        clearSavedGid(videoId);
+                        return null;
+                    })
+                : Promise.resolve(null);
+
+            return checkSaved.then(function (res) {
+                if (res) return res;
+                return findExistingAria2Task(targetPath).then(function (hit) {
+                    if (hit && hit.gid) {
+                        var attached = attachByStatus(hit, hit.gid);
+                        if (attached) return attached;
+                    }
+                    return addNew();
+                });
             });
+        }
+
+        function addNew() {
+            return aria2Rpc('aria2.addUri', ['token:' + cfg.aria2Secret, [picked.url], options])
+                .then(function (gid) {
+                    saveGid(videoId, gid);
+                    log('⏳ aria2 开始下载: ' + (options.out || picked.url) + '（gid=' + gid + '），完成后自动登记 MediaCenter');
+                    return waitAria2Complete(gid).then(function (st) {
+                        clearSavedGid(videoId);
+                        return { gid: gid, fileSize: parseInt(st.totalLength, 10) || 0 };
+                    }).catch(function (e) {
+                        if (!unloading && !(e && e.aborted)) clearSavedGid(videoId);
+                        throw e;
+                    });
+                })
+                .catch(function (e) {
+                    if (FILE_EXISTS_RE.test(e && e.message || '')) {
+                        return { skipped: true, fileSize: 0 };
+                    }
+                    throw e;
+                });
+        }
+        return attachOrAdd();
     }
 
     // 登记 MediaCenter：查重（filePath）→ POST（409 按哈希查重命中则用 existingId）→ PUT 补全元数据
@@ -440,12 +643,10 @@
         var payload = buildMcPayload(info, picked);
         var sourceMeta = JSON.stringify(payload);
 
-        return aria2Push(picked, options)
+        return aria2Push(picked, options, info.id, filePath)
             .then(function (dl) {
                 if (dl.skipped) {
                     log('ℹ aria2 检测到文件已存在，跳过下载，仍登记 MediaCenter: ' + target.display);
-                } else {
-                    log('✓ aria2 下载完成: ' + target.display + '，登记 MediaCenter');
                 }
                 return registerToMediaCenter(base, filePath, sourceMeta, info, dl.fileSize);
             });
@@ -574,29 +775,39 @@
         return lines.join('\n');
     }
 
-    // 收集当前页面上的视频卡片（兼容普通列表页、playlist 系列页、genre 搜索页）
-    // 返回: [{ url, id, title }]
+    // 收集当前页面上的视频卡片（兼容普通列表页、playlist 系列页、genre/制作公司搜索页、侧边清单）
+    // 返回: [{ url, id, title, cover }]
     function collectPageVideos(root) {
         root = root || document;
         var out = [], seen = {};
 
+        function normalizeWatchUrl(a) {
+            var raw = (a.getAttribute && a.getAttribute('href')) || a.href || '';
+            if (!raw) return '';
+            if (/^https?:\/\//i.test(raw)) return raw;
+            if (raw.indexOf('//') === 0) return location.protocol + raw;
+            return SITE + (raw.charAt(0) === '/' ? '' : '/') + raw;
+        }
+
         function addLink(a) {
-            var href = a.href;
+            var href = normalizeWatchUrl(a);
             var vm = href.match(/[?&]v=(\d+)/);
             if (!vm || seen[vm[1]]) return;
             seen[vm[1]] = 1;
-            var card = a.closest('.video-item-container') || a;
-            var title = card.getAttribute('title') ||
-                (card.querySelector('.title') ? card.querySelector('.title').textContent.trim() : '') ||
-                (card.querySelector('.video-title') ? card.querySelector('.video-title').textContent.trim() : '') ||
-                (card.querySelector('.home-rows-videos-title') ? card.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
-                (a.querySelector('.home-rows-videos-title') ? a.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
+            var card = (a.closest && (a.closest('.video-item-container') || a.closest('.playlist-video-card') || a.closest('.home-rows-videos-div'))) || a;
+            var title = (card.getAttribute && card.getAttribute('title')) ||
+                (a.getAttribute && a.getAttribute('title')) ||
+                (card.querySelector && card.querySelector('.title') ? card.querySelector('.title').textContent.trim() : '') ||
+                (card.querySelector && card.querySelector('.video-title') ? card.querySelector('.video-title').textContent.trim() : '') ||
+                (card.querySelector && card.querySelector('.home-rows-videos-title') ? card.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
+                (a.querySelector && a.querySelector('.home-rows-videos-title') ? a.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
+                (card.querySelector && card.querySelector('.card-mobile-title') ? card.querySelector('.card-mobile-title').textContent.trim() : '') ||
                 vm[1];
             // 竖屏封面：列表页卡片里的 img（image/cover/{id}.jpg）
             var cover = '';
-            var img = card.querySelector('img[src*="image/cover/"]') ||
+            var img = (card.querySelector && card.querySelector('img[src*="image/cover/"]')) ||
                       (a.querySelector && a.querySelector('img[src*="image/cover/"]'));
-            if (img) cover = img.src;
+            if (img) cover = img.getAttribute('src') || img.src || '';
             out.push({ url: href, id: vm[1], title: title.trim(), cover: cover });
         }
 
@@ -604,46 +815,61 @@
         var links = root.querySelectorAll('a.video-link[href*="/watch?v="]');
         for (var i = 0; i < links.length; i++) addLink(links[i]);
 
-        // 2) genre 搜索页 / playlist 系列页：直接 a[href*="/watch?v="]（无 video-link class）
-        //    genre 卡片：<a href="/watch?v=ID"><div.home-rows-videos-div><div.video-card-inner>…
-        //    playlist 卡片：<div.playlist-video-card><a href="…">
+        // 2) genre / 制作公司搜索页 / playlist 系列页：直接 a[href*="/watch?v="]（无 video-link class）
+        //    兼容 .video-card-inner / .playlist-video-card / .home-rows-videos-div / .video-item-container
         var directLinks = root.querySelectorAll('a[href*="/watch?v="]');
         for (var k = 0; k < directLinks.length; k++) {
             var a = directLinks[k];
-            if (a.classList.contains('video-link')) continue;   // 已处理
-            if (a.querySelector('.video-card-inner') || a.closest('.playlist-video-card')) {
+            if (a.classList && a.classList.contains('video-link')) continue;   // 已处理
+            if (a.closest && a.closest('nav, .navbar, footer')) continue;
+            if ((a.querySelector && (a.querySelector('.video-card-inner') || a.querySelector('.home-rows-videos-div'))) ||
+                (a.closest && (a.closest('.playlist-video-card') || a.closest('.video-item-container') || a.closest('.home-rows-videos-div')))) {
                 addLink(a);
             }
         }
         return out;
     }
 
-    // 抓取作者全部视频（自动尝试翻页）。
+    // 抓取作者或制作公司全部视频（自动翻页，支持 /user/{id}/uploaded 与 /search?...）。
     // 收集进度实时持久化到队列存储，页面切换/回退后可从中断的页码继续。
     function fetchAuthorVideos() {
         var q = loadQueue();
         if (!q || q.phase !== 'collect') return Promise.resolve([]);
         var qid = q.qid;
-        log('开始获取作者全部视频: ' + q.userUrl);
-        toast('正在获取作者视频列表…');
+        var label = q.label || '作者';
+        log('开始获取' + label + '全部视频: ' + q.userUrl);
+        toast('正在获取' + label + '视频列表…');
         function step() {
             var cur = loadQueue();
-            if (queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/队列被替换：立即终止
+            if (unloading || queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.userUrl + (q.userUrl.indexOf('?') > -1 ? '&' : '?') + 'page=' + q.page;
-            return gmFetch(url).then(function (html) {
+            return gmFetchWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
-                if (queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/替换：丢弃本页
+                if (unloading || queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
                 var videos = collectPageVideos(doc);
+                // 兜底：若 /user/{id}/uploaded 第 1 页无任何视频且这是制作公司/有名称，自动改走 /search?query=名称
+                if (q.page === 1 && videos.length === 0 && !q.fallbackUsed && q.artistName && /\/user\/\d+\/uploaded/.test(q.userUrl)) {
+                    q.fallbackUsed = true;
+                    q.userUrl = SITE + '/search?query=' + encodeURIComponent(q.artistName);
+                    q.page = 1;
+                    saveQueue(q);
+                    log('ℹ 主页无公开上传列表，改按「' + q.artistName + '」搜索收集…');
+                    return step();
+                }
                 var fresh = 0;
                 videos.forEach(function (v) {
                     if (!q.seen[v.id]) { q.seen[v.id] = 1; q.items.push(v); fresh++; }
                 });
-                saveQueue(q);   // 每收集一页就落盘，导航中断也不丢
-                log('作者第 ' + q.page + ' 页: ' + videos.length + ' 个视频' + (fresh < videos.length ? '（无新增，停止）' : ''));
-                if (queueStopFlag || !loadQueue() || loadQueue().qid !== qid) return [];
-                if (fresh === 0 || videos.length === 0 || q.page >= MAX_AUTHOR_PAGES) return q.items;
+                log(label + '第 ' + q.page + ' 页: ' + videos.length + ' 个视频' + (fresh < videos.length ? '（无新增，停止）' : ''));
+                if (unloading || queueStopFlag || !loadQueue() || loadQueue().qid !== qid) return [];
+                if (fresh === 0 || videos.length === 0 || q.page >= MAX_AUTHOR_PAGES) {
+                    saveQueue(q);
+                    return q.items;
+                }
                 q.page++;
+                saveQueue(q);   // 先推进页码再落盘：导航/刷新中断后直接从下一页继续，不会重复抓同一页误判 fresh===0
+                refreshQueueLock();
                 var next = step();
                 // 限速模式下翻页之间也等待间隔
                 return cfg.throttle ? delay(cfg.throttleSec * 1000).then(function () { return next; }) : next;
@@ -809,52 +1035,301 @@
         setTimeout(function () { URL.revokeObjectURL(url); }, 120000);
     }
 
-    // 浏览器直接下载：GM_xmlhttpRequest 取回二进制（onprogress 显示真实进度）→ <a download> 保存。
-    function browserDownload(picked, target) {
-        return new Promise(function (resolve) {
-            var lastTick = 0;
-            setProgressLine('⬇ 浏览器下载 ' + target.filename + ' — 连接中…');
-            GM_xmlhttpRequest({
-                method: 'GET',
-                url: picked.url,
-                headers: { 'Referer': SITE + '/', 'User-Agent': UA },
-                responseType: 'blob',
-                timeout: 0,          // 大视频不设超时
-                onprogress: function (p) {
-                    var now = Date.now();
-                    if (now - lastTick < 700) return;
-                    lastTick = now;
-                    var pct = p && p.total ? Math.round(p.loaded * 100 / p.total) : null;
-                    setProgressLine('⬇ ' + target.filename + ' — ' +
-                        (pct != null
-                            ? pct + '%（' + formatBytes(p.loaded) + ' / ' + formatBytes(p.total) + '）'
-                            : formatBytes(p && p.loaded)));
-                },
-                onload: function (res) {
-                    clearProgressLine();
-                    if (!res || res.status < 200 || res.status >= 400) {
-                        resolve({ ok: false, error: 'HTTP ' + (res ? res.status : '?') });
-                        return;
-                    }
-                    var blob = res.response;
-                    if (!(blob instanceof Blob)) {
-                        if (!blob) { resolve({ ok: false, error: '响应为空' }); return; }
-                        blob = new Blob([blob], { type: 'video/mp4' });
-                    }
-                    try {
-                        saveBlobAsFile(blob, target.filename);
-                        resolve({ ok: true, size: blob.size });
-                    } catch (e) {
-                        resolve({ ok: false, error: e.message || String(e) });
-                    }
-                },
-                onerror: function (e) {
-                    clearProgressLine();
-                    resolve({ ok: false, error: (e && e.error) || '网络错误' });
-                },
-                ontimeout: function () { clearProgressLine(); resolve({ ok: false, error: '下载超时' }); },
-                onabort: function () { clearProgressLine(); resolve({ ok: false, error: '已取消' }); }
+    /* ================================================================
+     *  浏览器分片断点续传缓存（IndexedDB + HTTP Range）
+     *  按 8MB 分片下载并实时落盘到 IndexedDB：
+     *  - 页面刷新/跳转时保留已落盘分片，下个页面自动从断点字节继续，不再从 0% 重下；
+     *  - 若服务端不支持 Range（返回 200），无缝回退整包保存；
+     *  - 下载完成或超过 24 小时自动清理缓存，不占空间。
+     * ================================================================ */
+    var DL_CHUNK_SIZE = 8 * 1024 * 1024;
+    var DL_CACHE_DB = 'h1dl_dl_cache';
+    var DL_CACHE_STORE = 'chunks';
+
+    var dlCache = (function () {
+        var dbPromise = null;
+        function openDb() {
+            if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+            if (dbPromise) return dbPromise;
+            dbPromise = new Promise(function (resolve) {
+                try {
+                    var req = indexedDB.open(DL_CACHE_DB, 1);
+                    req.onupgradeneeded = function (e) {
+                        var db = e.target.result;
+                        if (!db.objectStoreNames.contains(DL_CACHE_STORE)) {
+                            db.createObjectStore(DL_CACHE_STORE, { keyPath: 'key' });
+                        }
+                    };
+                    req.onsuccess = function (e) { resolve(e.target.result); };
+                    req.onerror = function () { resolve(null); };
+                } catch (e) { resolve(null); }
             });
+            return dbPromise;
+        }
+        function get(key) {
+            return openDb().then(function (db) {
+                if (!db) return null;
+                return new Promise(function (resolve) {
+                    try {
+                        var tx = db.transaction(DL_CACHE_STORE, 'readonly');
+                        var store = tx.objectStore(DL_CACHE_STORE);
+                        var req = store.get(key);
+                        req.onsuccess = function () {
+                            var meta = req.result;
+                            if (!meta || !meta.chunkCount) { resolve(meta || null); return; }
+                            // 按独立分片 key 读取，避免单记录 O(N²) 重复写盘
+                            var chunks = new Array(meta.chunkCount);
+                            var pending = meta.chunkCount;
+                            var broken = false;
+                            for (var i = 0; i < meta.chunkCount; i++) {
+                                (function (idx) {
+                                    var r = store.get(key + '#' + idx);
+                                    r.onsuccess = function () {
+                                        if (!r.result || !r.result.data) broken = true;
+                                        else chunks[idx] = r.result.data;
+                                        if (--pending === 0) {
+                                            if (broken) resolve(null);
+                                            else resolve({ key: key, offset: meta.offset, total: meta.total, chunkCount: meta.chunkCount, updatedAt: meta.updatedAt, chunks: chunks });
+                                        }
+                                    };
+                                    r.onerror = function () { broken = true; if (--pending === 0) resolve(null); };
+                                })(i);
+                            }
+                        };
+                        req.onerror = function () { resolve(null); };
+                    } catch (e) { resolve(null); }
+                });
+            });
+        }
+        function putChunk(key, idx, buf, offset, total) {
+            return openDb().then(function (db) {
+                if (!db) return;
+                return new Promise(function (resolve) {
+                    try {
+                        var tx = db.transaction(DL_CACHE_STORE, 'readwrite');
+                        var store = tx.objectStore(DL_CACHE_STORE);
+                        store.put({ key: key + '#' + idx, parentKey: key, data: buf, updatedAt: Date.now() });
+                        store.put({ key: key, offset: offset, total: total, chunkCount: idx + 1, updatedAt: Date.now() });
+                        tx.oncomplete = function () { resolve(); };
+                        tx.onerror = function () { resolve(); };
+                    } catch (e) { resolve(); }
+                });
+            });
+        }
+        function del(key) {
+            return openDb().then(function (db) {
+                if (!db) return;
+                return new Promise(function (resolve) {
+                    try {
+                        var tx = db.transaction(DL_CACHE_STORE, 'readwrite');
+                        var store = tx.objectStore(DL_CACHE_STORE);
+                        var req = store.get(key);
+                        req.onsuccess = function () {
+                            var meta = req.result;
+                            var cnt = (meta && meta.chunkCount) || 0;
+                            for (var i = 0; i < cnt; i++) store.delete(key + '#' + i);
+                            store.delete(key);
+                        };
+                        tx.oncomplete = function () { resolve(); };
+                        tx.onerror = function () { resolve(); };
+                    } catch (e) { resolve(); }
+                });
+            });
+        }
+        function cleanup(maxAgeMs) {
+            var cutoff = Date.now() - (maxAgeMs || 24 * 3600 * 1000);
+            return openDb().then(function (db) {
+                if (!db) return;
+                return new Promise(function (resolve) {
+                    try {
+                        var tx = db.transaction(DL_CACHE_STORE, 'readwrite');
+                        var store = tx.objectStore(DL_CACHE_STORE);
+                        var req = store.openCursor();
+                        req.onsuccess = function (e) {
+                            var cur = e.target.result;
+                            if (!cur) return;
+                            if (!cur.value || (cur.value.updatedAt || 0) < cutoff) cur.delete();
+                            cur.continue();
+                        };
+                        tx.oncomplete = function () { resolve(); };
+                        tx.onerror = function () { resolve(); };
+                    } catch (e) { resolve(); }
+                });
+            });
+        }
+        return { get: get, putChunk: putChunk, del: del, cleanup: cleanup };
+    })();
+
+    function parseContentRange(headersStr) {
+        if (!headersStr) return null;
+        var m = String(headersStr).match(/content-range:\s*bytes\s+(\d+)-(\d+)\/(\d+|\*)/i);
+        if (!m) return null;
+        return {
+            start: parseInt(m[1], 10),
+            end: parseInt(m[2], 10),
+            total: m[3] === '*' ? 0 : parseInt(m[3], 10)
+        };
+    }
+
+    var activeBrowserXhr = null;
+    function abortBrowserDownload() {
+        if (activeBrowserXhr) {
+            var h = activeBrowserXhr;
+            activeBrowserXhr = null;
+            try { if (typeof h.abort === 'function') h.abort(); } catch (e) {}
+        }
+        clearProgressLine();
+    }
+
+    // 浏览器直接下载（支持 HTTP Range + IndexedDB 分片断点续传，不支持 Range 时自动整包回退）
+    function browserDownload(picked, target, cacheKey) {
+        if (unloading || queueStopFlag) return Promise.resolve({ ok: false, aborted: true, error: '已停止' });
+        var key = cacheKey || (target.filename + '_' + (picked.quality || ''));
+
+        function fetchChunk(start, end, baseOffset, knownTotal, resumed) {
+            return new Promise(function (resolve) {
+                if (unloading || queueStopFlag) { resolve({ aborted: true }); return; }
+                var lastTick = 0;
+                var handle = null;
+                var headers = {
+                    'Referer': SITE + '/',
+                    'User-Agent': UA,
+                    'Range': 'bytes=' + start + '-' + end
+                };
+                handle = GM_xmlhttpRequest({
+                    method: 'GET',
+                    url: picked.url,
+                    headers: headers,
+                    responseType: 'arraybuffer',
+                    timeout: 0,
+                    onprogress: function (p) {
+                        if (unloading || queueStopFlag) return;
+                        var now = Date.now();
+                        if (now - lastTick < 500) return;
+                        lastTick = now;
+                        var loaded = baseOffset + (p && p.loaded ? p.loaded : 0);
+                        var tot = knownTotal || (p && p.total ? baseOffset + p.total : 0);
+                        var pct = tot ? Math.min(99, Math.round(loaded * 100 / tot)) : null;
+                        var prefix = resumed ? '⬇ 续传 ' : '⬇ ';
+                        setProgressLine(prefix + target.filename + ' — ' +
+                            (pct != null
+                                ? pct + '%（' + formatBytes(loaded) + ' / ' + formatBytes(tot) + '）'
+                                : formatBytes(loaded)));
+                    },
+                    onload: function (res) {
+                        untrackXhr(handle);
+                        if (activeBrowserXhr === handle) activeBrowserXhr = null;
+                        if (unloading || queueStopFlag) { resolve({ aborted: true }); return; }
+                        resolve({
+                            status: res ? res.status : 0,
+                            headers: res ? (res.responseHeaders || '') : '',
+                            data: res ? res.response : null
+                        });
+                    },
+                    onerror: function (e) {
+                        untrackXhr(handle);
+                        if (activeBrowserXhr === handle) activeBrowserXhr = null;
+                        if (unloading || queueStopFlag) { resolve({ aborted: true }); return; }
+                        resolve({ error: (e && e.error) || '网络错误' });
+                    },
+                    ontimeout: function () { untrackXhr(handle); if (activeBrowserXhr === handle) activeBrowserXhr = null; resolve({ error: '下载超时' }); },
+                    onabort: function () { untrackXhr(handle); if (activeBrowserXhr === handle) activeBrowserXhr = null; resolve({ aborted: true }); }
+                });
+                activeBrowserXhr = handle;
+                trackXhr(handle);
+            });
+        }
+
+        return dlCache.get(key).then(function (rec) {
+            var chunks = (rec && Array.isArray(rec.chunks) && rec.offset > 0) ? rec.chunks.slice() : [];
+            var offset = chunks.length ? (rec.offset || 0) : 0;
+            var total = chunks.length ? (rec.total || 0) : 0;
+            // 防御：异常残余缓存若 offset >= total，重置从 0 开始避免发出非法 Range
+            if (total > 0 && offset >= total) {
+                chunks = []; offset = 0; total = 0;
+            }
+            var resumed = offset > 0 && (!total || offset < total);
+            var retried416 = false;
+
+            if (resumed) {
+                var pct0 = total ? Math.round(offset * 100 / total) : 0;
+                log('↻ 检测到未完成缓存，从 ' + (total ? pct0 + '%（' + formatBytes(offset) + ' / ' + formatBytes(total) + '）' : formatBytes(offset)) + ' 断点续传: ' + target.filename);
+                setProgressLine('⬇ 续传 ' + target.filename + ' — ' + (total ? pct0 + '%' : formatBytes(offset)) + '…');
+            } else {
+                setProgressLine('⬇ 浏览器下载 ' + target.filename + ' — 连接中…');
+            }
+
+            function step() {
+                if (unloading || queueStopFlag) {
+                    clearProgressLine();
+                    return Promise.resolve({ ok: false, aborted: true, error: '已停止' });
+                }
+                var end = total ? Math.min(offset + DL_CHUNK_SIZE - 1, total - 1) : (offset + DL_CHUNK_SIZE - 1);
+                return fetchChunk(offset, end, offset, total, resumed).then(function (r) {
+                    if (r.aborted || unloading || queueStopFlag) {
+                        clearProgressLine();
+                        return { ok: false, aborted: true, error: '已停止' };
+                    }
+                    if (r.error) {
+                        clearProgressLine();
+                        return { ok: false, error: r.error };
+                    }
+                    // 416 Range Not Satisfiable：文件可能变更，清空缓存从 0 重试一次
+                    if (r.status === 416 && !retried416) {
+                        retried416 = true;
+                        chunks = []; offset = 0; total = 0; resumed = false;
+                        return dlCache.del(key).then(step);
+                    }
+                    // 200 OK：服务端忽略 Range 返回整包，直接保存
+                    if (r.status === 200) {
+                        clearProgressLine();
+                        var fullData = r.data;
+                        if (!fullData) return { ok: false, error: '响应为空' };
+                        var fullBlob = fullData instanceof Blob ? fullData : new Blob([fullData], { type: 'video/mp4' });
+                        try {
+                            saveBlobAsFile(fullBlob, target.filename);
+                        } catch (e) {
+                            return { ok: false, error: e.message || String(e) };
+                        }
+                        return dlCache.del(key).then(function () {
+                            return { ok: true, size: fullBlob.size, resumed: false };
+                        });
+                    }
+                    // 206 Partial Content：落盘当前分片并推进 offset
+                    if (r.status === 206) {
+                        var buf = r.data;
+                        var byteLen = buf ? (buf.byteLength || buf.size || 0) : 0;
+                        if (!buf || !byteLen) {
+                            clearProgressLine();
+                            return { ok: false, error: '分片响应为空' };
+                        }
+                        var cr = parseContentRange(r.headers);
+                        if (cr && cr.total) total = cr.total;
+                        chunks.push(buf);
+                        offset += byteLen;
+
+                        var done = total ? (offset >= total) : (byteLen < DL_CHUNK_SIZE);
+                        if (done) {
+                            clearProgressLine();
+                            var finalBlob = new Blob(chunks, { type: 'video/mp4' });
+                            try {
+                                saveBlobAsFile(finalBlob, target.filename);
+                            } catch (e) {
+                                return { ok: false, error: e.message || String(e) };
+                            }
+                            return dlCache.del(key).then(function () {
+                                return { ok: true, size: finalBlob.size, resumed: resumed };
+                            });
+                        }
+                        // 仅写入当前新增分片（O(1) 写盘），刷新/跳转后可从此处续传
+                        return dlCache.putChunk(key, chunks.length - 1, buf, offset, total).then(step);
+                    }
+                    clearProgressLine();
+                    return { ok: false, error: 'HTTP ' + (r.status || '?') };
+                });
+            }
+
+            return step();
         });
     }
 
@@ -964,6 +1439,7 @@
                 statPushed();
                 return true;
             }).catch(function (e) {
+                if (unloading || (e && e.aborted)) return null;
                 log('✗ MediaCenter 登记失败 ' + target.display + ' — ' + e.message, true);
                 statFailed();
                 return false;
@@ -978,34 +1454,39 @@
                 statPushed();
                 return afterMeta();
             }).catch(function (e) {
+                if (unloading || (e && e.aborted)) return null;
                 log('✗ 推送失败 ' + target.display + ' — ' + e.message, true);
                 statFailed();
                 return false;
             });
         }
 
-        // 浏览器直接下载：取二进制后由浏览器原生下载，文件名完全可控且带进度
-        return browserDownload(picked, target).then(function (r) {
+        // 浏览器直接下载：分片断点续传取二进制后由浏览器原生下载，文件名完全可控且带进度
+        var dlKey = (info.id || target.filename) + '_' + picked.quality;
+        return browserDownload(picked, target, dlKey).then(function (r) {
+            if (r.aborted || unloading || queueStopFlag) return null;
             if (!r.ok) {
                 log('✗ 浏览器下载失败(' + target.filename + '): ' + r.error + '，建议改用 aria2 模式', true);
                 statFailed();
                 return false;
             }
-            log('✓ 下载完成: ' + target.filename + '（' + formatBytes(r.size) + '）', 'ok');
+            log('✓ ' + (r.resumed ? '断点续传完成' : '下载完成') + ': ' + target.filename + '（' + formatBytes(r.size) + '）', 'ok');
             statPushed();
             return afterMeta();
         });
     }
 
-    // 抓取单个视频信息并推送下载；返回 Promise<boolean>
+    // 抓取单个视频信息并推送下载；返回 Promise<boolean|null>（null = 页面跳转中断，不记失败）
     function processItem(item, idx) {
-        return gmFetch(item.url).then(function (html) {
+        return gmFetchWithRetry(item.url).then(function (html) {
+            if (unloading) return null;
             var info = parseWatchPage(html, item.url);
             if (!info.title) info.title = item.title;
             // 竖屏封面来自列表页卡片（image/cover/{id}.jpg），视频页没有
             if (item.cover && !info.cover) info.cover = item.cover;
             return downloadOne(info, idx);
         }).catch(function (e) {
+            if (unloading || (e && e.aborted)) return null;
             log('✗ 获取信息失败: ' + item.title + ' — ' + e.message, true);
             return false;
         });
@@ -1025,9 +1506,53 @@
      * ================================================================ */
 
     var QUEUE_KEY = 'h1dl_queue';
+    var LOCK_KEY = 'h1dl_lock';
+    var LOCK_TTL = 15000;      // 15 秒租约超时（防止异常崩溃死锁；正常切页/刷新在 pagehide 立即释放）
+    var TAB_ID = 't' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+    var lockTimer = null;
     var queueRunning = false;
     var queueStopFlag = false;
     var collectRunning = '';   // 正在运行的收集链 qid（'' = 无）：防止同队列双链并发写
+
+    function readQueueLock() {
+        try {
+            var s = GM_getValue(LOCK_KEY, null);
+            return s ? JSON.parse(s) : null;
+        } catch (e) { return null; }
+    }
+    function isQueueLockOwner() {
+        var lk = readQueueLock();
+        return !!(lk && lk.tabId === TAB_ID);
+    }
+    function isLockedByOtherTab() {
+        var lk = readQueueLock();
+        return !!(lk && lk.tabId && lk.tabId !== TAB_ID && (Date.now() - (lk.ts || 0) < LOCK_TTL));
+    }
+    function acquireQueueLock(force) {
+        if (!force && isLockedByOtherTab()) return false;
+        GM_setValue(LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: Date.now() }));
+        return true;
+    }
+    function refreshQueueLock() {
+        if (isQueueLockOwner()) {
+            GM_setValue(LOCK_KEY, JSON.stringify({ tabId: TAB_ID, ts: Date.now() }));
+        }
+    }
+    function releaseQueueLock() {
+        stopLockHeartbeat();
+        if (isQueueLockOwner()) GM_deleteValue(LOCK_KEY);
+    }
+    function startLockHeartbeat() {
+        stopLockHeartbeat();
+        lockTimer = setInterval(function () {
+            if (unloading) { stopLockHeartbeat(); return; }
+            if (queueRunning || collectRunning) refreshQueueLock();
+            else stopLockHeartbeat();
+        }, 3000);
+    }
+    function stopLockHeartbeat() {
+        if (lockTimer) { clearInterval(lockTimer); lockTimer = null; }
+    }
 
     function loadQueue() {
         try {
@@ -1040,6 +1565,7 @@
         GM_deleteValue(QUEUE_KEY);
         queueRunning = false;
         queueStopFlag = false;
+        releaseQueueLock();
         renderStats();
     }
     function queueDoneCount(q) {
@@ -1054,7 +1580,9 @@
     // 启动批量推送（勾选下载 / 作者全部下载 共用入口）
     function startBatch(items) {
         if (!items.length) { toast('没有可下载的视频'); return; }
+        unloading = false;
         queueStopFlag = false;
+        acquireQueueLock(true);
         saveQueue({
             phase: 'push',
             qid: 'q' + Date.now() + '-' + Math.floor(Math.random() * 1e6),  // 队列唯一标识：防止旧 worker 把结果写进被替换的新队列
@@ -1072,12 +1600,14 @@
     // 队列执行引擎：认领 → 处理 → 落盘 → 下一个。
     // 认领(claim)与完成(done)都写存储，任意时刻页面被销毁都能无损恢复。
     function runQueue(resumed) {
-        if (queueRunning) return;
+        if (queueRunning || unloading) return;
         var q = loadQueue();
         if (!q || q.phase !== 'push' || !q.items.length) return;
+        if (!acquireQueueLock(false)) return;
         var qid = q.qid;                    // 本次运行的队列标识：识别队列是否已被新批次替换
         queueRunning = true;
         queueStopFlag = false;
+        startLockHeartbeat();
         expandLogPanel();
 
         var remaining = q.items.length - queueDoneCount(q);
@@ -1092,6 +1622,7 @@
 
         // 认领第一个未完成且未被其他 worker 认领的任务，返回下标；-1 = 无
         function claim() {
+            if (unloading || !isQueueLockOwner()) return -1;
             var qq = loadQueue();
             if (!qq || qq.qid !== qid) return -1;   // 队列已被新批次替换：停止认领
             for (var i = 0; i < qq.items.length; i++) {
@@ -1099,6 +1630,7 @@
                 if (!qq.done[it.id] && !qq.doing[it.id]) {
                     qq.doing[it.id] = Date.now();
                     saveQueue(qq);
+                    refreshQueueLock();
                     return i;
                 }
             }
@@ -1106,6 +1638,7 @@
         }
 
         function finishIfNeeded() {
+            if (unloading) return;
             var qq = loadQueue();
             if (!qq || qq.qid !== qid) return;
             if (queueFinished(qq)) {
@@ -1120,22 +1653,39 @@
         }
 
         function worker() {
-            if (queueStopFlag) return Promise.resolve();
+            if (unloading || queueStopFlag || !isQueueLockOwner()) return Promise.resolve();
             var qq = loadQueue();
             if (!qq || qq.qid !== qid || queueFinished(qq)) return Promise.resolve();
             var i = claim();
             if (i < 0) return Promise.resolve();
             var item = qq.items[i];
             return processItem(item, i).then(function (ok) {
+                // 页面正在跳转/刷新，或请求被卸载/手动停止中止：不写入 done/fail，保留给续传
+                if (unloading) return;
+                if (ok === null) {
+                    var qs = loadQueue();
+                    if (qs && qs.qid === qid && qs.doing && qs.doing[item.id]) {
+                        delete qs.doing[item.id];
+                        saveQueue(qs);
+                    }
+                    return;
+                }
                 var q2 = loadQueue();
                 if (!q2 || q2.qid !== qid) return;   // 队列已被新批次替换：丢弃本次结果，避免污染新队列
                 delete q2.doing[item.id];
                 q2.done[item.id] = 1;
-                if (ok) q2.ok++; else q2.fail++;
+                if (ok) {
+                    q2.ok++;
+                    recordCompletedId(item.id);
+                    uncheckById(item.id);
+                } else {
+                    q2.fail++;
+                }
                 saveQueue(q2);
+                refreshQueueLock();
                 renderStats();
                 finishIfNeeded();
-                if (queueStopFlag || queueFinished(loadQueue() || {})) return;
+                if (unloading || queueStopFlag || queueFinished(loadQueue() || {})) return;
                 if (cfg.throttle) return delay(cfg.throttleSec * 1000).then(worker);
                 return worker();
             });
@@ -1149,10 +1699,14 @@
         for (var k = 0; k < n; k++) workers.push(worker());
         Promise.all(workers).then(function () {
             queueRunning = false;
+            if (unloading) { stopLockHeartbeat(); return; }
             finishIfNeeded();
             var qn = loadQueue();
             if (queueStopFlag && qn && qn.qid === qid) {
+                releaseQueueLock();
                 log('==== 批量队列已停止（进度已保留，可通过菜单「继续批量任务」恢复）====', true);
+            } else if (!qn) {
+                releaseQueueLock();
             }
             // 停止/运行期间用户启动了新批次：startBatch 的 runQueue 当时因 queueRunning 被跳过，这里接力启动
             if (qn && qn.phase === 'push' && qn.qid !== qid && !qn.stopped && !queueFinished(qn)) {
@@ -1162,17 +1716,29 @@
         });
     }
 
-    // 手动停止：保留进度，但不自动恢复
+    // 手动停止：保留进度，但不自动恢复（浏览器下载会立即中止当前分片并保留已缓存断点）
     function stopQueue() {
         var q = loadQueue();
-        if (!q) { toast('当前没有待处理的批量任务'); return; }
+        if (!q) {
+            if (activeBrowserXhr) {
+                queueStopFlag = true;
+                abortBrowserDownload();
+                setTimeout(function () { queueStopFlag = false; }, 100);
+                log('已停止当前浏览器下载（已下载分片已保留）', true);
+                toast('已停止下载');
+                return;
+            }
+            toast('当前没有待处理的批量任务');
+            return;
+        }
         queueStopFlag = true;
+        abortBrowserDownload();
         if (q.phase === 'push') {
             q.stopped = true;
-            // 注意：不在此清 doing——在途 worker 仍在处理认领中的任务，
-            // 清了会导致这些任务被二次认领；跨页恢复时 resumeQueue/autoResume 会统一清理
+            // 注意：不在此清 doing——在途 aria2/抓取 worker 仍在收尾；
+            // 浏览器下载已被立即中止，对应 worker 会清理自身 doing 并保留分片断点
             saveQueue(q);
-            log('停止请求已发出，正在结束当前任务…', true);
+            log('停止请求已发出，已中止当前下载并保留进度…', true);
         } else {
             // collect / collectList：标记停止（不删队列，翻页循环检查标志后自然退出）
             q.stopped = true;
@@ -1187,6 +1753,7 @@
         if (!q) { toast('当前没有待处理的批量任务'); return; }
         if (!confirm('确定清空批量队列？将删除全部收集/推送进度，且无法恢复。')) return;
         queueStopFlag = true;      // 让在途 worker/收集链收尾，不再认领新任务
+        abortBrowserDownload();
         collectRunning = '';
         clearQueue();
         log('==== 批量队列已清空 ====', true);
@@ -1197,6 +1764,8 @@
     function resumeQueue() {
         var q = loadQueue();
         if (!q) { toast('当前没有待处理的任务'); return; }
+        unloading = false;
+        acquireQueueLock(true);   // 用户主动恢复：接管队列执行权
         if (q.phase === 'push') {
             q.stopped = false;
             if (!queueRunning) q.doing = {};   // 仅当无在途 worker（跨页恢复）时才清认领标记，避免在途任务被二次认领
@@ -1218,14 +1787,17 @@
         }
     }
 
-    // 页面加载时的自动续传入口
+    // 页面加载 / 切回前台时的自动续传入口
     function autoResume() {
+        if (unloading || queueRunning || collectRunning) return;
         var q = loadQueue();
         if (!q) return;
         expandLogPanel();
         if (q.phase === 'collect') {
             if (q.stopped) {
                 log('检测到已暂停的作者列表收集（已收集 ' + (q.items || []).length + ' 个，第 ' + (q.page || 1) + ' 页），可通过菜单「继续批量任务」恢复', true);
+            } else if (isLockedByOtherTab()) {
+                log('检测到另一标签页正在收集作者视频，本页暂不重复启动');
             } else {
                 log('检测到未完成的作者列表收集（已收集 ' + (q.items || []).length + ' 个，第 ' + (q.page || 1) + ' 页），自动继续…', true);
                 continueAuthorCollect();
@@ -1233,14 +1805,22 @@
         } else if (q.phase === 'collectList') {
             if (q.stopped) {
                 log('检测到已暂停的系列列表收集（已收集 ' + (q.items || []).length + ' 个，第 ' + (q.page || 1) + ' 页），可通过菜单「继续批量任务」恢复', true);
+            } else if (isLockedByOtherTab()) {
+                log('检测到另一标签页正在收集系列视频，本页暂不重复启动');
             } else {
                 log('检测到未完成的系列列表收集（已收集 ' + (q.items || []).length + ' 个，第 ' + (q.page || 1) + ' 页），自动继续…', true);
                 continueListCollect();
             }
         } else if (q.phase === 'push') {
+            if (stat.pushed === 0 && stat.failed === 0) {
+                stat.pushed = q.ok || 0;
+                stat.failed = q.fail || 0;
+            }
             if (q.stopped) {
                 log('检测到已手动暂停的批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），可通过菜单「继续批量任务」恢复', true);
-            } else {
+            } else if (isLockedByOtherTab()) {
+                log('检测到另一标签页正在执行批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），本页暂不重复启动');
+            } else if (acquireQueueLock(false)) {
                 log('检测到未完成的批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），自动继续推送…', true);
                 q.doing = {};
                 saveQueue(q);
@@ -1338,6 +1918,15 @@
      *  UI: 设置面板
      * ================================================================ */
 
+    function modeBadgeText() {
+        if (cfg.mediaCenter) return 'aria2 · MC';
+        return cfg.mode === 'browser' ? '浏览器' : 'aria2';
+    }
+    function refreshModeBadges() {
+        var txt = modeBadgeText();
+        document.querySelectorAll('.h1dl-mode-badge').forEach(function (el) { el.textContent = txt; });
+    }
+
     function openSettings() {
         var old = document.getElementById('h1dl-settings');
         if (old) { old.remove(); return; }
@@ -1346,51 +1935,101 @@
         overlay.id = 'h1dl-settings';
         overlay.innerHTML = [
             '<div class="h1dl-mask"></div>',
-            '<div class="h1dl-dialog">',
-            '  <h3>hanime1 批量下载 · 设置</h3>',
-            '  <label class="h1dl-row">下载方式',
-            '    <select id="h1dl-mode">',
-            '      <option value="aria2">aria2 RPC（推荐，支持代理/多线程/子目录）</option>',
-            '      <option value="browser">浏览器直接下载（无需 aria2，单线程）</option>',
-            '    </select>',
-            '  </label>',
-            '  <div id="h1dl-aria2-block">',
-            '    <label class="h1dl-row">aria2 RPC 地址<input id="h1dl-rpc" placeholder="http://127.0.0.1:6800/jsonrpc"></label>',
-            '    <label class="h1dl-row">aria2 RPC 密钥<input type="password" id="h1dl-secret" placeholder="留空表示无密钥"></label>',
-            '    <label class="h1dl-row">保存目录<input id="h1dl-dir" placeholder="留空 = aria2 默认目录，如 D:\\hanime"></label>',
-            '    <label class="h1dl-row">代理（传给 aria2）<input id="h1dl-proxy" placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"></label>',
+            '<div class="h1dl-dialog" role="dialog" aria-modal="true">',
+            '  <div class="h1dl-dlg-head">',
+            '    <div class="h1dl-dlg-brand">',
+            '      <span class="h1dl-dlg-icon">⬇</span>',
+            '      <div>',
+            '        <h3>hanime1 批量下载 <span class="h1dl-ver-pill">v1.5.0</span></h3>',
+            '        <div class="h1dl-dlg-sub">下载引擎 · 命名模板 · 元数据与跨页续传</div>',
+            '      </div>',
+            '    </div>',
+            '    <button type="button" id="h1dl-close-x" class="h1dl-icon-btn" title="关闭">✕</button>',
             '  </div>',
-            '  <div id="h1dl-browser-hint" class="h1dl-hint" style="display:none">浏览器模式：文件保存到<b>浏览器默认下载目录</b>，不支持子目录（重命名规则里的 / 与 \\ 也只会生成单层文件名，重命名规则照常生效）；NFO/封面 zip 与视频同名同层。需要目录结构请切回 aria2 模式。</div>',
-            '  <label class="h1dl-row"><span class="h1dl-chk"><input type="checkbox" id="h1dl-throttle"> 推送限速（任务逐个串行推送并等待间隔，防止请求过快被站点限制）</span></label>',
-            '  <label class="h1dl-row">任务间隔（秒）<input type="number" id="h1dl-throttle-sec" min="1" step="1" placeholder="5"></label>',
-            '  <label class="h1dl-row">优先画质',
-            '    <select id="h1dl-quality">',
-            '      <option value="auto">最高可用画质</option>',
-            '      <option value="1080p">1080p</option>',
-            '      <option value="720p">720p</option>',
-            '      <option value="480p">480p</option>',
-            '    </select>',
-            '  </label>',
-            '  <div id="h1dl-tpl-block">',
-            '    <label class="h1dl-row">重命名规则<input id="h1dl-tpl"></label>',
-            '    <div class="h1dl-hint">默认随下载方式：aria2 为 <b>{author}/{title} [{quality}]</b>（自动建作者子目录），浏览器为 <b>{title} [{quality}]</b>（仅单层文件名）。留空即用默认。<br>占位符：{title} 标题 · {author} 作者 · {id} 视频ID · {quality} 画质 · {date} 日期 · {index} 序号；用 <b>/</b> 或 <b>\\</b> 分隔可自动创建子目录（仅 aria2 模式；浏览器模式写分隔符也只生成单层文件名）</div>',
+            '  <div class="h1dl-dlg-body">',
+            '    <div class="h1dl-card">',
+            '      <div class="h1dl-card-hd">',
+            '        <span>下载引擎</span>',
+            '        <button type="button" id="h1dl-test" class="h1dl-btn-pill">测试 aria2 连接</button>',
+            '      </div>',
+            '      <label class="h1dl-row"><span>下载方式</span>',
+            '        <select id="h1dl-mode">',
+            '          <option value="aria2">aria2 RPC（推荐，多线程 / 代理 / 子目录）</option>',
+            '          <option value="browser">浏览器直接下载（无需 aria2，支持分片断点续传）</option>',
+            '        </select>',
+            '      </label>',
+            '      <div id="h1dl-aria2-block" class="h1dl-grid-2">',
+            '        <label class="h1dl-row"><span>aria2 RPC 地址</span><input id="h1dl-rpc" placeholder="http://127.0.0.1:6800/jsonrpc"></label>',
+            '        <label class="h1dl-row"><span>RPC 密钥</span><input type="password" id="h1dl-secret" placeholder="留空表示无密钥"></label>',
+            '        <label class="h1dl-row"><span>保存目录</span><input id="h1dl-dir" placeholder="留空 = 默认目录，如 D:\\hanime"></label>',
+            '        <label class="h1dl-row"><span>代理（all-proxy）</span><input id="h1dl-proxy" placeholder="http://127.0.0.1:7890"></label>',
+            '      </div>',
+            '      <div id="h1dl-browser-hint" class="h1dl-callout" style="display:none">浏览器模式默认保存到<b>浏览器下载目录</b>，支持 8MB 分片断点续传（刷新/切页不重下）；不支持建子目录，重命名里的 <code>/</code> 会自动平铺为文件名。</div>',
+            '    </div>',
+            '    <div class="h1dl-card">',
+            '      <div class="h1dl-card-hd"><span>画质 · 限速 · 命名</span></div>',
+            '      <div class="h1dl-grid-2">',
+            '        <label class="h1dl-row"><span>优先画质</span>',
+            '          <select id="h1dl-quality">',
+            '            <option value="auto">最高可用画质</option>',
+            '            <option value="1080p">1080p</option>',
+            '            <option value="720p">720p</option>',
+            '            <option value="480p">480p</option>',
+            '          </select>',
+            '        </label>',
+            '        <label class="h1dl-row"><span>限速间隔（秒）</span><input type="number" id="h1dl-throttle-sec" min="1" step="1" placeholder="5"></label>',
+            '      </div>',
+            '      <label class="h1dl-switch-row">',
+            '        <span class="h1dl-sw-text"><b>推送限速</b><small>逐个串行推送并等待间隔，降低触发站点风控的概率</small></span>',
+            '        <span class="h1dl-switch"><input type="checkbox" id="h1dl-throttle"><span class="h1dl-slider"></span></span>',
+            '      </label>',
+            '      <div id="h1dl-tpl-block">',
+            '        <label class="h1dl-row"><span>重命名规则</span><input id="h1dl-tpl"></label>',
+            '        <div class="h1dl-chips" title="点击插入变量到重命名规则">',
+            '          <span class="h1dl-chip-label">快捷插入：</span>',
+            '          <button type="button" class="h1dl-chip" data-tok="{author}">{author}</button>',
+            '          <button type="button" class="h1dl-chip" data-tok="{title}">{title}</button>',
+            '          <button type="button" class="h1dl-chip" data-tok="{quality}">{quality}</button>',
+            '          <button type="button" class="h1dl-chip" data-tok="{date}">{date}</button>',
+            '          <button type="button" class="h1dl-chip" data-tok="{id}">{id}</button>',
+            '          <button type="button" class="h1dl-chip" data-tok="{index}">{index}</button>',
+            '        </div>',
+            '        <div class="h1dl-hint">留空跟随默认：aria2 为 <b>{author}/{title} [{quality}]</b>，浏览器为 <b>{title} [{quality}]</b>；用 <code>/</code> 或 <code>\\</code> 分隔自动建子目录（仅 aria2）。</div>',
+            '      </div>',
+            '    </div>',
+            '    <div class="h1dl-card">',
+            '      <div class="h1dl-card-hd"><span>元数据与实验性功能</span></div>',
+            '      <label class="h1dl-switch-row">',
+            '        <span class="h1dl-sw-text"><b>导出 NFO 与封面元数据 <em class="h1dl-tag">Beta</em></b><small>批量完成后打包 Emby 兼容 .nfo + 封面/横幅 zip</small></span>',
+            '        <span class="h1dl-switch"><input type="checkbox" id="h1dl-meta"><span class="h1dl-slider"></span></span>',
+            '      </label>',
+            '      <label class="h1dl-switch-row">',
+            '        <span class="h1dl-sw-text"><b>显示实验性功能</b><small>展开 MediaCenter 自动入库登记配置</small></span>',
+            '        <span class="h1dl-switch"><input type="checkbox" id="h1dl-exp-show"><span class="h1dl-slider"></span></span>',
+            '      </label>',
+            '      <div id="h1dl-exp-block" class="h1dl-exp-box">',
+            '        <div class="h1dl-card-hd">',
+            '          <span class="h1dl-exp-title">MediaCenter 自动登记（配合 aria2）</span>',
+            '          <button type="button" id="h1dl-test-mc" class="h1dl-btn-pill">测试连接</button>',
+            '        </div>',
+            '        <label class="h1dl-switch-row">',
+            '          <span class="h1dl-sw-text"><b>启用 MediaCenter 登记</b><small>aria2 下载完成后自动登记本地路径与完整元数据</small></span>',
+            '          <span class="h1dl-switch"><input type="checkbox" id="h1dl-mc"><span class="h1dl-slider"></span></span>',
+            '        </label>',
+            '        <div class="h1dl-grid-2">',
+            '          <label class="h1dl-row"><span>API 地址</span><input id="h1dl-mc-base" placeholder="http://127.0.0.1:3000/api"></label>',
+            '          <label class="h1dl-row"><span>API 令牌</span><input type="password" id="h1dl-mc-token" placeholder="MediaCenter API_TOKEN"></label>',
+            '        </div>',
+            '        <div class="h1dl-hint">「保存目录」须为 MediaCenter 可访问的服务器路径（同机或共享存储）；跨页刷新会自动接管原 aria2 任务，不会重复下载。</div>',
+            '      </div>',
+            '    </div>',
             '  </div>',
-            '  <label class="h1dl-row"><span class="h1dl-chk"><input type="checkbox" id="h1dl-meta"> 导出 NFO 与封面元数据（Beta）</span></label>',
-            '  <div class="h1dl-hint">每个视频生成 <b>同名 .nfo</b>（标题/作者/标签/点赞/简介/日期）与 <b>-poster.jpg 封面</b>、<b>-banner.jpg 横幅</b>，统一打包进 zip，批量完成后自动下载，解压整目录拖入下载目录即可。</div>',
-            '  <label class="h1dl-row"><span class="h1dl-chk"><input type="checkbox" id="h1dl-exp-show"> 显示实验性功能</span></label>',
-            '  <div id="h1dl-exp-block">',
-            '    <div class="h1dl-exp">实验性：MediaCenter 登记（配合 aria2）</div>',
-            '    <label class="h1dl-row"><span class="h1dl-chk"><input type="checkbox" id="h1dl-mc"> aria2 下载完成后自动登记到 MediaCenter（浏览器下载不可用）</span></label>',
-            '    <label class="h1dl-row">MediaCenter API 地址<input id="h1dl-mc-base" placeholder="http://127.0.0.1:3000/api"></label>',
-            '    <label class="h1dl-row">API 令牌（MediaCenter 的 API_TOKEN）<input type="password" id="h1dl-mc-token" placeholder="静态服务令牌，留空无法通过鉴权"></label>',
-            '    <div class="h1dl-hint">开启后流程：直链推给 <b>aria2</b> 下载（「保存目录」须为 MediaCenter 可访问的<b>服务器路径</b>，aria2 与 MediaCenter 需同机或共享存储）→ 下载完成后自动 <b>POST /media</b> 登记本地路径 + <b>PUT /media/:id</b> 补全标题/作者/标签/简介。</div>',
-            '    <div class="h1dl-btns"><button id="h1dl-test-mc" class="h1dl-btn-ghost">测试 MediaCenter 连接</button></div>',
-            '  </div>',
-            '  <div class="h1dl-btns">',
-            '    <button id="h1dl-test" class="h1dl-btn-ghost">测试 aria2 连接</button>',
-            '    <span style="flex:1"></span>',
-            '    <button id="h1dl-cancel" class="h1dl-btn-ghost">取消</button>',
-            '    <button id="h1dl-save" class="h1dl-btn-main">保存</button>',
+            '  <div class="h1dl-dlg-foot">',
+            '    <span class="h1dl-foot-tip">ESC 或点击遮罩关闭</span>',
+            '    <div class="h1dl-btns">',
+            '      <button type="button" id="h1dl-cancel" class="h1dl-btn-ghost">取消</button>',
+            '      <button type="button" id="h1dl-save" class="h1dl-btn-main">保存设置</button>',
+            '    </div>',
             '  </div>',
             '</div>'
         ].join('');
@@ -1411,6 +2050,37 @@
         overlay.querySelector('#h1dl-mc').checked = !!cfg.mediaCenter;
         overlay.querySelector('#h1dl-mc-base').value = cfg.mediaCenterBase || DEFAULT_CONFIG.mediaCenterBase;
         overlay.querySelector('#h1dl-mc-token').value = cfg.mediaCenterToken || '';
+
+        function closeDialog() {
+            document.removeEventListener('keydown', onEsc);
+            overlay.remove();
+        }
+        function onEsc(e) {
+            if (e.key === 'Escape') closeDialog();
+        }
+        document.addEventListener('keydown', onEsc);
+        overlay.querySelector('.h1dl-mask').addEventListener('click', closeDialog);
+        overlay.querySelector('#h1dl-close-x').addEventListener('click', closeDialog);
+
+        // 点击变量胶囊直接追加到重命名输入框
+        overlay.querySelectorAll('.h1dl-chip').forEach(function (btn) {
+            btn.addEventListener('click', function () {
+                var inp = overlay.querySelector('#h1dl-tpl');
+                var tok = btn.getAttribute('data-tok') || '';
+                if (!inp) return;
+                inp.value = (inp.value || '') + tok;
+                inp.focus();
+            });
+        });
+
+        // 限速开关联动：关闭时淡化间隔输入框
+        function refreshThrottleState() {
+            var on = overlay.querySelector('#h1dl-throttle').checked;
+            var sec = overlay.querySelector('#h1dl-throttle-sec');
+            if (sec) sec.disabled = !on;
+        }
+        overlay.querySelector('#h1dl-throttle').addEventListener('change', refreshThrottleState);
+        refreshThrottleState();
 
         // 实验性总开关：关闭 = 整块隐藏（保存时还会强制 mediaCenter=false）
         function refreshExpState() {
@@ -1448,7 +2118,7 @@
         // 实验性模式下 aria2 控件保持可用（下载要靠 aria2），测试按钮各自独立：
         // 「测试 aria2 连接」始终测 aria2，「测试 MediaCenter 连接」测 MediaCenter
 
-        overlay.querySelector('#h1dl-cancel').addEventListener('click', function () { overlay.remove(); });
+        overlay.querySelector('#h1dl-cancel').addEventListener('click', closeDialog);
 
         overlay.querySelector('#h1dl-test').addEventListener('click', function () {
             // 用输入框当前值测试 aria2，不落盘
@@ -1489,21 +2159,52 @@
             cfg.mediaCenterBase = overlay.querySelector('#h1dl-mc-base').value.trim() || DEFAULT_CONFIG.mediaCenterBase;
             cfg.mediaCenterToken = overlay.querySelector('#h1dl-mc-token').value.trim();
             saveCfg();
-            overlay.remove();
+            refreshModeBadges();
+            closeDialog();
             toast('设置已保存');
         });
     }
 
     /* ================================================================
-     *  UI: 列表页 勾选框 + 工具栏
+     *  UI: 列表页 勾选框（支持跨页持久勾选）+ 工具栏
      * ================================================================ */
 
     var CHECK_ATTR = 'data-h1dl-checked';
+    var SELECTED_KEY = 'h1dl_selected';
+
+    function loadSelectedMap() {
+        try {
+            var s = GM_getValue(SELECTED_KEY, null);
+            var obj = s ? JSON.parse(s) : {};
+            return (obj && typeof obj === 'object') ? obj : {};
+        } catch (e) { return {}; }
+    }
+    function saveSelectedMap(map) {
+        GM_setValue(SELECTED_KEY, JSON.stringify(map || {}));
+    }
+    function setSelectedItem(id, item) {
+        if (!id) return;
+        var map = loadSelectedMap();
+        map[String(id)] = item;
+        saveSelectedMap(map);
+    }
+    function removeSelectedItem(id) {
+        if (!id) return;
+        var map = loadSelectedMap();
+        if (String(id) in map) {
+            delete map[String(id)];
+            saveSelectedMap(map);
+        }
+    }
+    function clearSelectedMap() {
+        GM_deleteValue(SELECTED_KEY);
+    }
 
     // 找到某视频链接对应的「卡片容器」（用于放勾选框 + 记录勾选状态）
     function findCardContainer(a) {
         return a.closest('.video-item-container') ||
                a.closest('.playlist-video-card') ||
+               a.closest('.home-rows-videos-div') ||
                (a.querySelector('.video-card-inner') ? a : null) ||
                a;
     }
@@ -1517,9 +2218,24 @@
                card.querySelector('a[href*="/watch?v="]');
     }
 
+    function extractCardItem(card, a) {
+        var vm = a.href.match(/[?&]v=(\d+)/);
+        var title = (card.getAttribute('title') || '').trim() ||
+            (card.querySelector('.video-title') ? card.querySelector('.video-title').textContent.trim() : '') ||
+            (card.querySelector('.home-rows-videos-title') ? card.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
+            (a.querySelector('.home-rows-videos-title') ? a.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
+            (vm ? vm[1] : '');
+        var cover = '';
+        var img = card.querySelector('img[src*="image/cover/"]') ||
+                  (a.querySelector && a.querySelector('img[src*="image/cover/"]'));
+        if (img) cover = img.src;
+        return { url: a.href, id: vm ? vm[1] : '', title: title, cover: cover };
+    }
+
     function injectCheckboxes() {
-        // 遍历所有 watch 链接（按 ID 去重），为其卡片容器注入勾选框
+        // 遍历所有 watch 链接（按 ID 去重），为其卡片容器注入勾选框，并恢复跨页已勾选状态
         var seen = {};
+        var selMap = loadSelectedMap();
         var links = document.querySelectorAll('a[href*="/watch?v="]');
         for (var i = 0; i < links.length; i++) {
             (function (link) {
@@ -1529,17 +2245,24 @@
                 if (card && card.querySelector && card.querySelector('.h1dl-check')) return;
                 if (!card) return;
                 seen[vm[1]] = 1;
+                var vid = vm[1];
+                var isSaved = !!selMap[vid];
 
                 var cb = document.createElement('div');
-                cb.className = 'h1dl-check';
+                cb.className = 'h1dl-check' + (isSaved ? ' h1dl-checked' : '');
+                cb.setAttribute('data-h1dl-vid', vid);
                 cb.innerHTML = '<input type="checkbox">';
-                cb.title = '勾选加入批量下载';
+                cb.title = '勾选加入批量下载（支持跨页多选）';
                 var input = cb.querySelector('input');
+                if (card && card.setAttribute) card.setAttribute(CHECK_ATTR, isSaved ? '1' : '0');
+                if (isSaved) input.checked = true;
                 input.addEventListener('click', function (e) { e.stopPropagation(); });
                 input.addEventListener('change', function () {
                     // 用闭包捕获的 card（注入时的卡片容器），避免 closest 误匹配到勾选框自身
                     if (card && card.setAttribute) card.setAttribute(CHECK_ATTR, this.checked ? '1' : '0');
                     cb.classList.toggle('h1dl-checked', this.checked);
+                    if (this.checked) setSelectedItem(vid, extractCardItem(card, link));
+                    else removeSelectedItem(vid);
                     updateToolbarCount();
                 });
                 cb.addEventListener('click', function (e) {
@@ -1550,42 +2273,100 @@
                     inp.dispatchEvent(new Event('change'));
                 });
 
-                // 找到放勾选框的位置（封面图/缩略图容器）
+                // 找到放勾选框的位置（注意：不能直接插入到 <img> 空元素内部，需挂在其父容器上）
+                var imgEl = card.querySelector('img');
+                var imgParent = (imgEl && imgEl.parentNode && imgEl.parentNode.tagName !== 'IMG') ? imgEl.parentNode : null;
                 var host = card.querySelector('.thumb-container') ||
                            card.querySelector('.video-card-inner') ||
-                           card.querySelector('img') ||
+                           imgParent ||
                            link;
                 if (host && host.style) host.style.position = 'relative';
                 host.insertBefore(cb, host.firstChild);
             })(links[i]);
         }
+        updateToolbarCount();
     }
 
     function getCheckedItems() {
+        var map = loadSelectedMap();
+        var keys = Object.keys(map);
+        if (keys.length) {
+            return keys.map(function (k) { return map[k]; });
+        }
+        // 兜底：兼容未走存储的 DOM 勾选节点
         var out = [];
         document.querySelectorAll('[' + CHECK_ATTR + '="1"]').forEach(function (card) {
             var a = findCardLink(card);
             if (!a) return;
-            var vm = a.href.match(/[?&]v=(\d+)/);
-            var title = (card.getAttribute('title') || '').trim() ||
-                (card.querySelector('.video-title') ? card.querySelector('.video-title').textContent.trim() : '') ||
-                (card.querySelector('.home-rows-videos-title') ? card.querySelector('.home-rows-videos-title').textContent.trim() : '') ||
-                (a.querySelector('.home-rows-videos-title') ? a.querySelector('.home-rows-videos-title').textContent.trim() : '');
-            // 竖屏封面（image/cover/{id}.jpg）
-            var cover = '';
-            var img = card.querySelector('img[src*="image/cover/"]') ||
-                      (a.querySelector && a.querySelector('img[src*="image/cover/"]'));
-            if (img) cover = img.src;
-            out.push({ url: a.href, id: vm ? vm[1] : '', title: title, cover: cover });
+            out.push(extractCardItem(card, a));
         });
         return out;
     }
 
     function selectAll(checked) {
+        if (!checked) {
+            // 取消全选：清空全部已勾选（含跨页勾选）并同步取消当前页勾选框
+            clearSelectedMap();
+        }
         document.querySelectorAll('.h1dl-check input').forEach(function (inp) {
-            inp.checked = checked;
-            inp.dispatchEvent(new Event('change'));
+            if (inp.checked !== checked) {
+                inp.checked = checked;
+                inp.dispatchEvent(new Event('change'));
+            }
         });
+        updateToolbarCount();
+    }
+
+    // 取消指定视频 ID 的勾选（同步移除跨页勾选记录 + 取消当前页勾选框）
+    function uncheckById(id) {
+        if (!id) return;
+        removeSelectedItem(id);
+        document.querySelectorAll('.h1dl-check[data-h1dl-vid="' + String(id) + '"] input').forEach(function (inp) {
+            if (inp.checked) {
+                inp.checked = false;
+                inp.dispatchEvent(new Event('change'));
+            }
+        });
+        updateToolbarCount();
+    }
+
+    // 同步跨页/跨标签勾选状态到当前页 DOM
+    function syncSelectionFromStore() {
+        var selMap = loadSelectedMap();
+        document.querySelectorAll('.h1dl-check[data-h1dl-vid]').forEach(function (cb) {
+            var vid = cb.getAttribute('data-h1dl-vid');
+            var should = !!selMap[vid];
+            var inp = cb.querySelector('input');
+            if (inp && inp.checked !== should) {
+                inp.checked = should;
+                cb.classList.toggle('h1dl-checked', should);
+                var card = cb.closest('[' + CHECK_ATTR + ']') || cb.parentNode;
+                if (card && card.setAttribute) card.setAttribute(CHECK_ATTR, should ? '1' : '0');
+            }
+        });
+        updateToolbarCount();
+    }
+
+    // 记录近期已完成下载的视频 ID（供浏览器后退 bfcache 恢复页面时同步取消已完成的勾选）
+    var COMPLETED_KEY = 'h1dl_completed_ids';
+    function recordCompletedId(id) {
+        if (!id) return;
+        try {
+            var raw = sessionStorage.getItem(COMPLETED_KEY);
+            var list = raw ? JSON.parse(raw) : [];
+            if (list.indexOf(String(id)) < 0) list.push(String(id));
+            if (list.length > 200) list = list.slice(list.length - 200);
+            sessionStorage.setItem(COMPLETED_KEY, JSON.stringify(list));
+        } catch (e) {}
+    }
+    function syncCompletedCheckboxes() {
+        try {
+            var raw = sessionStorage.getItem(COMPLETED_KEY);
+            if (!raw) return;
+            var list = JSON.parse(raw);
+            if (Array.isArray(list)) list.forEach(uncheckById);
+        } catch (e) {}
+        syncSelectionFromStore();
     }
 
     var toolbar = null;
@@ -1596,18 +2377,22 @@
         toolbar.id = 'h1dl-rail';
         toolbar.innerHTML =
             '<div class="h1dl-rail-panel">' +
-            '  <div class="h1dl-rail-title">hanime 下载</div>' +
+            '  <div class="h1dl-rail-head">' +
+            '    <span class="h1dl-rail-title">批量下载</span>' +
+            '    <span class="h1dl-mode-badge">' + modeBadgeText() + '</span>' +
+            '  </div>' +
             '  <button id="h1dl-tb-all">全选本页</button>' +
             '  <button id="h1dl-tb-none">取消全选</button>' +
-            '  <button id="h1dl-tb-dl" class="h1dl-tb-main">下载勾选(<b id="h1dl-tb-count">0</b>)</button>' +
-            '  <button id="h1dl-tb-cfg">⚙ 设置</button>' +
+            '  <button id="h1dl-tb-dl" class="h1dl-tb-main">下载勾选 (<b id="h1dl-tb-count">0</b>)</button>' +
+            '  <button id="h1dl-tb-cfg" class="h1dl-tb-ghost">⚙ 设置</button>' +
             '</div>' +
-            '<div class="h1dl-rail-handle">' +
+            '<div class="h1dl-rail-handle" title="下载工具">' +
             '  <span class="h1dl-rail-badge" id="h1dl-rail-badge"></span>' +
             '  <span class="h1dl-ch">下</span><span class="h1dl-ch">载</span>' +
             '  <span class="h1dl-ch">工</span><span class="h1dl-ch">具</span>' +
             '</div>';
         document.body.appendChild(toolbar);
+        updateToolbarCount();
 
         toolbar.querySelector('#h1dl-tb-all').addEventListener('click', function () { selectAll(true); });
         toolbar.querySelector('#h1dl-tb-none').addEventListener('click', function () { selectAll(false); });
@@ -1643,10 +2428,138 @@
      *  UI: 视频播放页 面板
      * ================================================================ */
 
+    // 在视频播放页寻找作者区「訂閱 / 订阅」按钮（若外层包了紧凑 <form>，返回该 <form> 以便插在其右侧）
+    function findWatchSubscribeAnchor() {
+        var EXCLUDE = '#h1dl-rail,#h1dl-log,#h1dl-watch-panel,.modal,nav,.navbar,.video-item-container,.home-rows-videos-div,.playlist-video-card';
+        var SUB_TEXT_RE = /^(已?訂閱|已?订阅|已?追蹤|已?追踪|subscribe|subscribed|follow|following)(\s*\d[\d,.kKwW万萬]*)?$/i;
+
+        function isVisibleBtn(el) {
+            if (!el || el === document.body || el === document.documentElement) return false;
+            if (el.closest && el.closest(EXCLUDE)) return false;
+            if (el.offsetParent === null) return false;
+            if (el.getBoundingClientRect) {
+                var r = el.getBoundingClientRect();
+                if ((r.width === 0 && r.height === 0) || r.width > 300 || r.height > 80) return false;
+            }
+            return true;
+        }
+        function unwrapFormAnchor(btn) {
+            if (!btn) return null;
+            var p = btn.parentElement;
+            if (p && p.tagName === 'FORM' && (p.textContent || '').trim().length <= 32) return p;
+            return btn;
+        }
+        function searchIn(root) {
+            if (!root) return null;
+            // 1) 优先按 id / class / form[action] 匹配订阅按钮
+            var byAttr = root.querySelectorAll('[id*="subscribe" i], [class*="subscribe" i], form[action*="subscribe" i] button, form[action*="subscribe" i] input[type="submit"]');
+            for (var i = 0; i < byAttr.length; i++) {
+                var el = byAttr[i];
+                if (!isVisibleBtn(el)) continue;
+                var t = (el.textContent || el.value || '').trim();
+                if (t.length <= 24) return unwrapFormAnchor(el);
+            }
+            // 2) 按可见文本「訂閱 / 已訂閱 / 追蹤 / Subscribe」匹配
+            var nodes = root.querySelectorAll('button, a, input[type="submit"], [role="button"], div, span');
+            for (var j = 0; j < nodes.length; j++) {
+                var n = nodes[j];
+                if (n.children && n.children.length > 2) continue;
+                if (!isVisibleBtn(n)) continue;
+                var txt = (n.textContent || n.value || '').replace(/notifications[_a-z]*|add|check/ig, '').trim();
+                if (SUB_TEXT_RE.test(txt)) {
+                    var host = (n.closest && n.closest('button, a, [role="button"], .btn')) || n;
+                    if (isVisibleBtn(host)) return unwrapFormAnchor(host);
+                }
+            }
+            return null;
+        }
+
+        // 先在 #video-artist-name 所在的作者信息行内查找（最精准）
+        var artistEl = document.getElementById('video-artist-name');
+        if (artistEl) {
+            var cur = artistEl.parentElement;
+            for (var depth = 0; depth < 4 && cur && cur !== document.body; depth++) {
+                if (cur.querySelector && (cur.querySelector('video') || cur.querySelector('#shareBtn-title'))) break;
+                var hit = searchIn(cur);
+                if (hit) return hit;
+                cur = cur.parentElement;
+            }
+        }
+        // 兜底：在播放页主体范围内查找
+        return searchIn(document);
+    }
+
+    // 贴近站点原生按钮（订阅/分享/排序）时，读取其高度/圆角/字号保持大小一致，
+    // 同时允许所在 flex 行在作者名过长时自然换行，避免把点赞和简介挤在一起。
+    function syncStyleFromAnchor(panel, anchorEl) {
+        if (!panel || !anchorEl || typeof getComputedStyle !== 'function') return;
+        try {
+            var ref = anchorEl;
+            if (ref.tagName === 'FORM') {
+                ref = ref.querySelector('button, input[type="submit"], a') || ref;
+            }
+            var cs = getComputedStyle(ref);
+            var h = parseFloat(cs.height);
+            if (!isNaN(h) && h >= 28 && h <= 46) {
+                panel.style.setProperty('--h1-btn-h', Math.round(h) + 'px');
+            }
+            var r = cs.borderTopLeftRadius || cs.borderRadius;
+            if (r && r !== '0px') {
+                panel.style.setProperty('--h1-btn-r', r);
+            }
+            var fs = parseFloat(cs.fontSize);
+            if (!isNaN(fs) && fs >= 12 && fs <= 15) {
+                panel.style.setProperty('--h1-btn-fs', Math.round(fs * 10) / 10 + 'px');
+            }
+            // 向上检查 2 层 flex 容器，开启换行并解除固定高度限制，防止长作者名把点赞/简介挤成一团或重叠
+            var cur = anchorEl.parentElement;
+            for (var depth = 0; depth < 2 && cur && cur !== document.body; depth++) {
+                if (cur.querySelector && cur.querySelector('video')) break;
+                var pcs = getComputedStyle(cur);
+                if (pcs && /flex/.test(pcs.display || '')) {
+                    cur.style.flexWrap = 'wrap';
+                    if (!cur.style.rowGap || cur.style.rowGap === 'normal') cur.style.rowGap = '6px';
+                    if (pcs.height && pcs.height !== 'auto') {
+                        cur.style.minHeight = pcs.height;
+                        cur.style.height = 'auto';
+                    }
+                }
+                cur = cur.parentElement;
+            }
+        } catch (e) {}
+    }
+
     function injectWatchPanel() {
-        if (document.getElementById('h1dl-watch-panel')) return;
         var titleEl = document.getElementById('shareBtn-title');
         if (!titleEl) return;
+        var existing = document.getElementById('h1dl-watch-panel');
+        var subAnchor = findWatchSubscribeAnchor();
+
+        // 若之前插在兜底位置，而作者订阅按钮稍后出现，自动迁到订阅按钮旁
+        if (existing) {
+            if (subAnchor && subAnchor.parentNode && !existing.classList.contains('h1dl-inline-group')) {
+                existing.classList.add('h1dl-inline-group');
+                subAnchor.parentNode.insertBefore(existing, subAnchor.nextSibling);
+                syncStyleFromAnchor(existing, subAnchor);
+            }
+            // 若侧边清单稍后才渲染出来，补插「下载系列」按钮
+            if (!existing.querySelector('#h1dl-wp-series') && existing.querySelector('#h1dl-wp-author')) {
+                var lazyCtx = detectWatchContext();
+                if (lazyCtx.series) {
+                    var sb = document.createElement('button');
+                    sb.type = 'button';
+                    sb.id = 'h1dl-wp-series';
+                    sb.className = 'h1dl-btn-ghost';
+                    sb.title = '批量下载当前系列（侧边清单）全部视频';
+                    sb.textContent = '下载系列';
+                    sb.addEventListener('click', function () {
+                        downloadWatchSeries(detectWatchContext().series || lazyCtx.series);
+                    });
+                    existing.insertBefore(sb, existing.querySelector('#h1dl-wp-author'));
+                }
+            }
+            return;
+        }
 
         var panel = document.createElement('div');
         panel.id = 'h1dl-watch-panel';
@@ -1692,59 +2605,233 @@
             if (lm) info.likePct = parseInt(lm[1], 10);
         }
 
+        var watchCtx = detectWatchContext();
         var qualities = Object.keys(info.sources).sort(function (a, b) { return parseInt(b) - parseInt(a); });
         if (!qualities.length) {
-            panel.innerHTML = '<span class="h1dl-warn">未检测到视频源（可能需要登录/付费）</span>';
-        } else {
             panel.innerHTML =
-                '<span class="h1dl-wp-label">画质</span>' +
-                '<select id="h1dl-wp-q">' +
-                '<option value="auto">最高(' + qualities[0] + ')</option>' +
-                qualities.map(function (q) { return '<option value="' + q + '">' + q + '</option>'; }).join('') +
-                '</select>' +
-                '<button id="h1dl-wp-dl" class="h1dl-btn-main">⬇ 下载当前视频</button>' +
-                '<button id="h1dl-wp-author" class="h1dl-btn-ghost">👤 批量下载当前作者</button>' +
-                '<button id="h1dl-wp-cfg" class="h1dl-btn-ghost">⚙ 设置</button>';
+                '<span class="h1dl-warn">未检测到视频源</span>' +
+                '<button type="button" id="h1dl-wp-cfg" class="h1dl-btn-ghost h1dl-btn-icon" title="下载设置">⚙</button>';
+        } else {
+            var defaultQ = (cfg.quality !== 'auto' && info.sources[cfg.quality]) ? cfg.quality : qualities[0];
+            var seriesBtnHtml = watchCtx.series
+                ? '<button type="button" id="h1dl-wp-series" class="h1dl-btn-ghost" title="批量下载当前系列（侧边清单）全部视频">下载系列</button>'
+                : '';
+            var creatorBtnTitle = watchCtx.isStudio
+                ? ('批量下载制作公司' + (watchCtx.artistName ? '「' + watchCtx.artistName + '」' : '') + '全部视频')
+                : '批量下载该作者全部视频';
+            panel.innerHTML =
+                '<div class="h1dl-wp-qwrap">' +
+                '<select id="h1dl-wp-q" title="选择画质">' +
+                qualities.map(function (q) { return '<option value="' + q + '"' + (q === defaultQ ? ' selected' : '') + '>' + q + '</option>'; }).join('') +
+                '</select></div>' +
+                '<button type="button" id="h1dl-wp-dl" class="h1dl-btn-main" title="下载当前视频">下载</button>' +
+                seriesBtnHtml +
+                '<button type="button" id="h1dl-wp-author" class="h1dl-btn-ghost" title="' + xmlEsc(creatorBtnTitle) + '">作者</button>' +
+                '<button type="button" id="h1dl-wp-cfg" class="h1dl-btn-ghost h1dl-btn-icon" title="下载设置">⚙</button>';
         }
 
-        titleEl.parentNode.insertBefore(panel, titleEl.nextSibling);
+        if (subAnchor && subAnchor.parentNode) {
+            panel.className = 'h1dl-inline-group';
+            subAnchor.parentNode.insertBefore(panel, subAnchor.nextSibling);
+            syncStyleFromAnchor(panel, subAnchor);
+        } else {
+            titleEl.parentNode.insertBefore(panel, titleEl.nextSibling);
+        }
 
         if (qualities.length) {
             panel.querySelector('#h1dl-wp-dl').addEventListener('click', function () {
+                queueStopFlag = false;
                 var q = panel.querySelector('#h1dl-wp-q').value;
                 var backup = cfg.quality;
                 cfg.quality = q;   // 临时覆盖画质（downloadOne 内同步完成取源）
                 downloadOne(info, null);
                 cfg.quality = backup;
             });
+            var seriesBtn = panel.querySelector('#h1dl-wp-series');
+            if (seriesBtn) {
+                seriesBtn.addEventListener('click', function () {
+                    downloadWatchSeries(detectWatchContext().series || watchCtx.series);
+                });
+            }
             panel.querySelector('#h1dl-wp-author').addEventListener('click', downloadCurrentAuthor);
         }
         var cfgBtn = panel.querySelector('#h1dl-wp-cfg');
         if (cfgBtn) cfgBtn.addEventListener('click', openSettings);
     }
 
-    // 从当前页提取作者并批量下载其全部上传视频
+    // 规范化链接并去掉已有 page= 参数（供翻页收集使用）
+    function normalizePageBaseUrl(rawUrl) {
+        if (!rawUrl) return '';
+        var u = rawUrl;
+        if (!/^https?:\/\//i.test(u)) {
+            u = u.indexOf('//') === 0 ? (location.protocol + u) : (SITE + (u.charAt(0) === '/' ? '' : '/') + u);
+        }
+        return u.replace(/([?&])page=\d+&?/g, '$1').replace(/[?&]$/, '');
+    }
+
+    // 识别播放页上下文：区分「独立作者/社团」与「里番/泡面番（制作公司 + 系列清单）」
+    function detectWatchContext() {
+        var artistEl = document.getElementById('video-artist-name');
+        var artistName = artistEl ? artistEl.textContent.trim() : '';
+        var artistLink = null;
+        if (artistEl) {
+            artistLink = artistEl.tagName === 'A'
+                ? artistEl
+                : ((artistEl.closest && artistEl.closest('a')) || (artistEl.querySelector && artistEl.querySelector('a')) || null);
+        }
+        var artistHref = artistLink ? normalizePageBaseUrl(artistLink.getAttribute('href') || artistLink.href || '') : '';
+
+        // 1) 独立作者/社团侧边「查看全部上传」链接（显式 /user/{id}/uploaded，不误取评论区普通 /user/）
+        var upLinkEl = document.querySelector('a[href*="/user/"][href*="/uploaded"]');
+        var upHref = upLinkEl ? normalizePageBaseUrl(upLinkEl.getAttribute('href') || upLinkEl.href || '') : '';
+
+        // 2) 检查当前视频是否属于里番 / 泡面番分类
+        var isAnimeGenre = false;
+        var genreLinks = document.querySelectorAll('a[href*="genre="]');
+        for (var g = 0; g < genreLinks.length; g++) {
+            var gText = (genreLinks[g].textContent || '').trim();
+            var gHref = decodeURIComponent(genreLinks[g].getAttribute('href') || '');
+            if (/裏番|里番|泡麵番|泡面番/.test(gText) || /裏番|里番|泡麵番|泡面番/.test(gHref)) {
+                isAnimeGenre = true;
+                break;
+            }
+        }
+
+        // 3) 检测侧边「清单」（实际为该里番/泡面番的系列）
+        var series = null;
+        var plLinks = document.querySelectorAll('a[href*="/playlist?list="]');
+        for (var p = 0; p < plLinks.length; p++) {
+            var pl = plLinks[p];
+            if (pl.closest && pl.closest('nav, .navbar, .modal, #h1dl-rail, #h1dl-log')) continue;
+            var lm = (pl.getAttribute('href') || pl.href || '').match(/[?&]list=(\d+)/);
+            if (lm) {
+                series = { type: 'playlist', listId: lm[1], base: SITE + '/playlist?list=' + lm[1] + '&sort=latest' };
+                break;
+            }
+        }
+        // 若侧边清单未给 /playlist?list= 链接，直接从侧边清单容器提取剧集链接（排除社团上传侧边栏）
+        if (!series && !upHref) {
+            var plWrap = document.querySelector('#video-playlist-wrapper, #playlist-scroll, .playlist-scroll, .video-playlist-wrapper, .video-playlist-container');
+            if (plWrap) {
+                var headTxt = (plWrap.textContent || '').slice(0, 120);
+                var looksLikeSeries = /清單|清单|系列|playlist/i.test(headTxt) || isAnimeGenre;
+                var looksLikeCircle = /社團|社团|全部上傳|全部上传/.test(headTxt);
+                if (looksLikeSeries && !looksLikeCircle) {
+                    var plItems = collectPageVideos(plWrap);
+                    if (!plItems.length) {
+                        var rawLinks = plWrap.querySelectorAll('a[href*="/watch?v="]');
+                        var seenPl = {};
+                        for (var r = 0; r < rawLinks.length; r++) {
+                            var ra = rawLinks[r];
+                            var rh = normalizePageBaseUrl(ra.getAttribute('href') || ra.href || '');
+                            var rvm = rh.match(/[?&]v=(\d+)/);
+                            if (!rvm || seenPl[rvm[1]]) continue;
+                            seenPl[rvm[1]] = 1;
+                            var rt = (ra.getAttribute('title') || ra.textContent || '').replace(/\s+/g, ' ').trim() || rvm[1];
+                            plItems.push({ url: rh, id: rvm[1], title: rt, cover: '' });
+                        }
+                    }
+                    if (plItems.length) series = { type: 'dom', items: plItems };
+                }
+            }
+        }
+
+        // 4) 判定是「制作公司」还是「独立作者/社团」
+        var artistIsSearch = /\/search(?:\?|$)/i.test(artistHref);
+        var artistIsUser = /\/user\/\d+/.test(artistHref);
+        var isStudio = artistIsSearch || isAnimeGenre || (!!series && !upHref && !artistIsUser);
+
+        // 5) 推导创作者/制作公司收集入口 URL
+        var creatorUrl = '';
+        if (isStudio) {
+            if (artistIsSearch) creatorUrl = artistHref;
+            else if (artistIsUser) creatorUrl = toUploadedUrl(artistHref);
+            else if (artistName) creatorUrl = SITE + '/search?query=' + encodeURIComponent(artistName);
+        } else {
+            if (artistIsUser) {
+                creatorUrl = toUploadedUrl(artistHref);
+            } else if (upHref) {
+                creatorUrl = toUploadedUrl(upHref);
+            } else if (artistEl) {
+                // 只在作者信息行附近找 /user/ 链接，绝不误取评论区路人账号
+                var cur = artistEl.parentElement;
+                for (var d = 0; d < 4 && cur && cur !== document.body; d++) {
+                    if (cur.querySelector && cur.querySelector('video')) break;
+                    var uLink = cur.querySelector('a[href*="/user/"]');
+                    if (uLink) {
+                        creatorUrl = toUploadedUrl(normalizePageBaseUrl(uLink.getAttribute('href') || uLink.href || ''));
+                        break;
+                    }
+                    cur = cur.parentElement;
+                }
+            }
+            if (!creatorUrl && artistIsSearch) creatorUrl = artistHref;
+            else if (!creatorUrl && artistName) creatorUrl = SITE + '/search?query=' + encodeURIComponent(artistName);
+        }
+
+        return {
+            artistName: artistName,
+            isStudio: isStudio,
+            creatorUrl: creatorUrl,
+            series: series
+        };
+    }
+
+    // 播放页直接批量下载当前系列（来自侧边清单 /playlist?list= 或侧边剧集 DOM）
+    function downloadWatchSeries(series) {
+        if (!series) { toast('当前页未检测到系列清单'); return; }
+        if (series.type === 'playlist' && series.base) {
+            unloading = false;
+            queueStopFlag = false;
+            acquireQueueLock(true);
+            saveQueue({
+                phase: 'collectList',
+                qid: 'l' + Date.now() + '-' + Math.floor(Math.random() * 1e6),
+                base: series.base,
+                page: 1,
+                seen: {},
+                items: []
+            });
+            continueListCollect();
+            return;
+        }
+        if (series.items && series.items.length) {
+            if (!confirm('当前系列共 ' + series.items.length + ' 个视频，全部加入下载队列？')) return;
+            startBatch(series.items);
+            return;
+        }
+        toast('该系列没有可下载的视频');
+    }
+
+    // 从当前页提取作者或制作公司并批量下载其全部视频
     function downloadCurrentAuthor() {
         var userUrl = '';
+        var label = '作者';
+        var artistName = '';
         if (isUserPage()) {
             // 当前就在作者页（主页或 /uploaded 均可），取地址栏
-            userUrl = location.href;
+            userUrl = toUploadedUrl(location.href);
         } else {
-            // 播放页：优先取右侧作者列表底部的「查看全部上传」链接（playlist-footer），
-            // 其次取作者头像/名字链接（页面第一个 /user/ 链接即作者本人）
-            var upLink = document.querySelector('a[href*="/user/"][href*="/uploaded"]');
-            var userLink = upLink || document.querySelector('a[href*="/user/"]');
-            if (!userLink) { toast('当前页未找到作者主页链接'); return; }
-            userUrl = userLink.href;
+            var ctx = detectWatchContext();
+            if (!ctx.creatorUrl) {
+                toast(ctx.isStudio ? '当前页未找到制作公司信息' : '当前页未找到作者主页链接');
+                return;
+            }
+            userUrl = ctx.creatorUrl;
+            artistName = ctx.artistName;
+            label = ctx.isStudio ? ('制作公司' + (artistName ? '「' + artistName + '」' : '')) : '作者';
         }
-        // 统一改走 /uploaded 专页：主页只有最近 12 个且翻页无效
-        userUrl = toUploadedUrl(userUrl);
         // 收集任务也持久化：翻页收集期间切页/回退，下个页面自动接着收集
+        unloading = false;
         queueStopFlag = false;
+        acquireQueueLock(true);
         saveQueue({
             phase: 'collect',
             qid: 'c' + Date.now() + '-' + Math.floor(Math.random() * 1e6),  // 队列唯一标识：旧收集链检测到队列被替换即中止
             userUrl: userUrl,
+            label: label,
+            artistName: artistName,
+            fallbackUsed: false,
             page: 1,
             seen: {},
             items: []
@@ -1752,76 +2839,250 @@
         continueAuthorCollect();
     }
 
-    // 执行/续传「作者视频收集」队列，收集完 → 确认 → 转入推送队列
+    // 执行/续传「作者/制作公司视频收集」队列，收集完 → 确认 → 转入推送队列
     function continueAuthorCollect() {
+        if (unloading) return;
         var q = loadQueue();
         if (!q || q.phase !== 'collect') return;
-        if (q.stopped) { clearQueue(); log('已取消作者列表收集', true); return; }
+        var label = q.label || '作者';
+        if (q.stopped) { clearQueue(); log('已取消' + label + '列表收集', true); return; }
         // 同队列已在收集 → 跳过；若 running 是别的 qid，说明队列已被新收集替换，
         // 旧链会在 step() 的 qid 检测处自行中止，这里照常启动新链
         if (collectRunning === q.qid) return;
+        if (!acquireQueueLock(false)) return;
         collectRunning = q.qid;
+        startLockHeartbeat();
         fetchAuthorVideos().then(function (items) {
             if (collectRunning === q.qid) collectRunning = '';
+            if (unloading) { stopLockHeartbeat(); return; }
             var cur = loadQueue();
-            if (!cur) return;                      // 队列已被清除
+            if (!cur) { releaseQueueLock(); return; }                      // 队列已被清除
             if (cur.qid !== q.qid) return;         // 队列已被新收集/新任务替换：本链失效，静默退出，不碰新队列
-            if (queueStopFlag) { clearQueue(); log('已取消作者列表收集', true); return; }
-            if (!items.length) { clearQueue(); toast('未找到该作者的公开视频'); return; }
-            if (!confirm('该作者共 ' + items.length + ' 个视频，全部加入下载队列？')) {
+            if (queueStopFlag) { clearQueue(); log('已取消' + label + '列表收集', true); return; }
+            if (!items.length) { clearQueue(); toast('未找到' + label + '的公开视频'); return; }
+            if (!confirm(label + '共 ' + items.length + ' 个视频，全部加入下载队列？')) {
                 clearQueue();
                 return;
             }
             startBatch(items);
         }).catch(function (e) {
             if (collectRunning === q.qid) collectRunning = '';
-            log('✗ 获取作者视频失败: ' + e.message + '（进度已保留，刷新或打开任意页面会自动重试）', true);
-            toast('获取作者视频失败，稍后自动重试');
+            stopLockHeartbeat();
+            if (unloading || (e && e.aborted)) return;
+            releaseQueueLock();
+            log('✗ 获取' + label + '视频失败: ' + e.message + '（进度已保留，刷新或打开任意页面会自动重试）', true);
+            toast('获取' + label + '视频失败，稍后自动重试');
         });
     }
 
-    // 作者主页上显示批量下载按钮
+    // 找到视频卡片列表的外层容器（若卡片直接放在 Bootstrap .row / grid 里，插在 .row 上方避免挤进第一格）
+    function findGridInsertionAnchor(cardEl) {
+        if (!cardEl || !cardEl.parentNode) return null;
+        var parent = cardEl.parentNode;
+        if (parent !== document.body && parent.parentNode && parent.parentNode !== document.documentElement && (
+            /\brow\b|grid|videos-wrapper|playlist-videos/i.test(parent.className || '') ||
+            (parent.children && parent.children.length > 1 && parent.children[0] === cardEl)
+        )) {
+            return { parent: parent.parentNode, before: parent };
+        }
+        return { parent: parent, before: cardEl };
+    }
+
+    // 在作者页定位「分享」按钮（兼容 Material Icons / FontAwesome / div / a / button / 订阅按钮兜底）
+    function findUserShareButton() {
+        var EXCLUDE = '#h1dl-rail,#h1dl-log,#h1dl-user-panel,.modal,nav,.navbar,.video-item-container,.home-rows-videos-div,.playlist-video-card';
+        function isUsable(el) {
+            if (!el || el === document.body || el === document.documentElement) return false;
+            if (el.id === 'shareBtn-title') return false;
+            if (el.closest && el.closest(EXCLUDE)) return false;
+            if (el.offsetParent === null) return false;
+            var txt = (el.textContent || '').trim();
+            if (txt.length > 24) return false;
+            if (el.getBoundingClientRect) {
+                var r = el.getBoundingClientRect();
+                if (r.width === 0 && r.height === 0) return false;
+                if (r.width > 300 || r.height > 80) return false;
+            }
+            return true;
+        }
+        function climbButton(el) {
+            var cur = el;
+            for (var depth = 0; depth < 3 && cur && cur.parentElement; depth++) {
+                if (/^(BUTTON|A)$/.test(cur.tagName) ||
+                    cur.getAttribute('role') === 'button' ||
+                    cur.getAttribute('onclick') ||
+                    cur.getAttribute('data-toggle') ||
+                    cur.getAttribute('data-bs-toggle') ||
+                    cur.getAttribute('data-target') ||
+                    /\bbtn\b|share|action/i.test(cur.className || '')) {
+                    if (isUsable(cur)) return cur;
+                }
+                cur = cur.parentElement;
+            }
+            return isUsable(el) ? el : null;
+        }
+
+        // 1) 优先匹配 Material Icons / 图标（hanime1 全站普遍用 <i class="material-icons">share</i>）
+        var icons = document.querySelectorAll('i, span.material-icons, span.material-icons-outlined, span.material-symbols-outlined, svg');
+        for (var i = 0; i < icons.length; i++) {
+            var ic = icons[i];
+            if (ic.closest && ic.closest(EXCLUDE)) continue;
+            var itxt = (ic.textContent || '').trim().toLowerCase();
+            var icls = String(ic.className || '');
+            if (itxt === 'share' || itxt === 'ios_share' || /fa-share|icon-share|share-icon/i.test(icls)) {
+                var hostBtn = climbButton(ic);
+                if (hostBtn) return hostBtn;
+            }
+        }
+
+        // 2) 按 id / class / data-target / onclick / title / aria-label 匹配分享按钮
+        var byAttr = document.querySelectorAll('[id*="share" i], [class*="share" i], [data-target*="share" i], [onclick*="share" i], [title*="分享"], [aria-label*="分享"], [title*="share" i], [aria-label*="share" i]');
+        for (var j = 0; j < byAttr.length; j++) {
+            var cand = climbButton(byAttr[j]);
+            if (cand) return cand;
+        }
+
+        // 3) 按可见按钮文案「分享 / Share」匹配（包含 div/span/a/button）
+        var byText = document.querySelectorAll('button, a, div, span');
+        for (var k = 0; k < byText.length; k++) {
+            var el = byText[k];
+            if (el.children && el.children.length > 2) continue;
+            var t = (el.textContent || '').replace(/share|ios_share/ig, '').trim();
+            if (/^分享$|^share$/i.test(t) || (/分享/.test(t) && t.length <= 6)) {
+                var btn = climbButton(el);
+                if (btn) return btn;
+            }
+        }
+
+        // 4) 兜底：匹配作者头部的「訂閱 / 订阅 / 追蹤 / 追踪」按钮（通常就在分享按钮旁边）
+        for (var m = 0; m < byText.length; m++) {
+            var el2 = byText[m];
+            if (el2.children && el2.children.length > 2) continue;
+            var t2 = (el2.textContent || '').trim();
+            if (/^(已?訂閱|已?订阅|已?追蹤|已?追踪|subscribe|subscribed)$/i.test(t2)) {
+                var subBtn = climbButton(el2);
+                if (subBtn) return subBtn;
+            }
+        }
+        return null;
+    }
+
+    // 作者主页上显示批量下载按钮（优先贴近作者分享按钮；若分享按钮延迟出现会自动迁过去）
     function injectUserPagePanel() {
-        if (!isUserPage() || document.getElementById('h1dl-user-panel')) return;
+        if (!isUserPage()) return;
+        var existing = document.getElementById('h1dl-user-panel');
+        var shareBtn = findUserShareButton();
+
+        // 若之前已放了兜底条，而分享按钮稍后加载出来了，直接迁移到分享按钮旁边
+        if (existing) {
+            if (shareBtn && shareBtn.parentNode && !existing.classList.contains('h1dl-inline-group')) {
+                existing.remove();
+            } else {
+                return;
+            }
+        }
+
         var p = document.createElement('div');
         p.id = 'h1dl-user-panel';
-        p.innerHTML =
-            '<button id="h1dl-up-dl" class="h1dl-btn-main">⬇ 批量下载当前作者全部视频</button>' +
-            '<button id="h1dl-up-page" class="h1dl-btn-ghost">⬇ 下载本页视频</button>' +
-            '<button id="h1dl-up-cfg" class="h1dl-btn-ghost">⚙ 设置</button>';
-        var container = document.querySelector('.video-item-container');
-        if (!container || !container.parentNode) return;
-        container.parentNode.insertBefore(p, container);
+        if (shareBtn && shareBtn.parentNode) {
+            var anchorEl = (shareBtn.parentElement && shareBtn.parentElement.tagName === 'FORM' && (shareBtn.parentElement.textContent || '').trim().length <= 32)
+                ? shareBtn.parentElement
+                : shareBtn;
+            p.className = 'h1dl-inline-group';
+            p.innerHTML =
+                '<button type="button" id="h1dl-up-dl" class="h1dl-btn-main" title="批量下载该作者全部视频">下载作者全部</button>';
+            anchorEl.parentNode.insertBefore(p, anchorEl.nextSibling);
+            syncStyleFromAnchor(p, anchorEl);
+        } else {
+            var container = document.querySelector('.video-item-container, .home-rows-videos-div');
+            var anchor = findGridInsertionAnchor(container);
+            if (!anchor) return;
+            p.innerHTML =
+                '<button type="button" id="h1dl-up-dl" class="h1dl-btn-main" title="批量下载该作者全部视频">下载作者全部</button>';
+            anchor.parent.insertBefore(p, anchor.before);
+        }
         p.querySelector('#h1dl-up-dl').addEventListener('click', downloadCurrentAuthor);
-        p.querySelector('#h1dl-up-page').addEventListener('click', function () {
-            var items = collectPageVideos(document);
-            if (!items.length) { toast('本页未找到视频'); return; }
-            startBatch(items);
-        });
-        p.querySelector('#h1dl-up-cfg').addEventListener('click', openSettings);
     }
 
-    // 系列列表页（playlist）显示批量下载按钮（支持翻页收集整个系列）
+    // 在系列页定位排序按钮组（最新 / 热门 / 最热 / 最早）的最后一个可见项，将下载按钮紧贴在其右侧
+    function findPlaylistSortAnchor() {
+        var EXCLUDE = '#h1dl-rail,#h1dl-log,#h1dl-playlist-panel,.modal,nav,.navbar,.video-item-container,.home-rows-videos-div,.playlist-video-card';
+        var SORT_RE = /^(最新|最熱|最热|熱門|热门|最早|最舊|最旧|latest|popular|oldest|views)$/i;
+        function isVisibleItem(el) {
+            if (!el || el === document.body || el === document.documentElement) return false;
+            if (el.closest && el.closest(EXCLUDE)) return false;
+            if (el.offsetParent === null) return false;
+            if (el.getBoundingClientRect) {
+                var r = el.getBoundingClientRect();
+                if ((r.width === 0 && r.height === 0) || r.width > 260 || r.height > 70) return false;
+            }
+            return true;
+        }
+        function pickLast(list) {
+            var valid = [];
+            for (var i = 0; i < list.length; i++) {
+                if (isVisibleItem(list[i])) valid.push(list[i]);
+            }
+            if (!valid.length) return null;
+            return valid[valid.length - 1];
+        }
+
+        // 1) 优先匹配带 sort= 参数的排序链接（如 ?list=...&sort=latest / popular / oldest）
+        var sortLinks = document.querySelectorAll('a[href*="sort="]');
+        var lastLink = pickLast(sortLinks);
+        if (lastLink) return lastLink;
+
+        // 2) 兜底按排序文案（最新 / 热门 / 最热 / 最早）匹配
+        var nodes = document.querySelectorAll('a, button, span, div');
+        var matched = [];
+        for (var j = 0; j < nodes.length; j++) {
+            var n = nodes[j];
+            if (n.children && n.children.length > 2) continue;
+            var txt = (n.textContent || '').trim();
+            if (SORT_RE.test(txt) && isVisibleItem(n)) {
+                var btn = (n.closest && n.closest('a, button, [role="button"], .btn')) || n;
+                if (matched.indexOf(btn) < 0) matched.push(btn);
+            }
+        }
+        return matched.length ? matched[matched.length - 1] : null;
+    }
+
+    // 系列列表页（playlist）显示「下载整个系列」按钮（贴在 最新/热门/最早 排序栏旁；本页已有右侧栏，不重复放设置按钮）
     function injectPlaylistPanel() {
-        if (!isPlaylistPage() || document.getElementById('h1dl-playlist-panel')) return;
-        var p = document.createElement('div');
+        if (!isPlaylistPage()) return;
+        var existing = document.getElementById('h1dl-playlist-panel');
+        var sortAnchor = findPlaylistSortAnchor();
+
+        if (existing) {
+            if (sortAnchor && sortAnchor.parentNode && !existing.classList.contains('h1dl-inline-group')) {
+                existing.remove();
+            } else {
+                return;
+            }
+        }
+
+        var isLiTarget = !!(sortAnchor && sortAnchor.parentElement && sortAnchor.parentElement.tagName === 'LI');
+        var p = document.createElement(isLiTarget ? 'li' : 'div');
         p.id = 'h1dl-playlist-panel';
-        p.innerHTML =
-            '<button id="h1dl-pl-all" class="h1dl-btn-main">⬇ 批量下载本系列全部</button>' +
-            '<button id="h1dl-pl-page" class="h1dl-btn-ghost">⬇ 下载本页视频</button>' +
-            '<button id="h1dl-pl-cfg" class="h1dl-btn-ghost">⚙ 设置</button>';
-        var container = document.querySelector('.playlist-video-card, .video-item-container');
-        if (!container || !container.parentNode) return;
-        container.parentNode.insertBefore(p, container);
-        p.querySelector('#h1dl-pl-page').addEventListener('click', function () {
-            var items = collectPageVideos(document);
-            if (!items.length) { toast('本页未找到视频'); return; }
-            startBatch(items);
-        });
+        if (sortAnchor && sortAnchor.parentNode) {
+            var target = isLiTarget ? sortAnchor.parentElement : sortAnchor;
+            if (isLiTarget) p.style.listStyle = 'none';
+            p.className = 'h1dl-inline-group';
+            p.innerHTML =
+                '<button type="button" id="h1dl-pl-all" class="h1dl-btn-main" title="自动翻页收集并下载本系列全部视频">下载系列</button>';
+            target.parentNode.insertBefore(p, target.nextSibling);
+            syncStyleFromAnchor(p, sortAnchor);
+        } else {
+            var container = document.querySelector('.playlist-video-card, .video-item-container, .home-rows-videos-div');
+            var anchor = findGridInsertionAnchor(container);
+            if (!anchor) return;
+            p.innerHTML =
+                '<button type="button" id="h1dl-pl-all" class="h1dl-btn-main" title="自动翻页收集并下载本系列全部视频">下载系列</button>';
+            anchor.parent.insertBefore(p, anchor.before);
+        }
         p.querySelector('#h1dl-pl-all').addEventListener('click', function () {
             downloadCurrentPlaylist();
         });
-        p.querySelector('#h1dl-pl-cfg').addEventListener('click', openSettings);
     }
 
     // 收集当前系列（playlist）全部视频：自动翻页（?page=N），去重后入队
@@ -1831,47 +3092,57 @@
         if (!listId) { toast('未识别到系列 ID'); return; }
         // 构造翻页基 URL（保留 list 参数，去掉 page）
         var base = SITE + '/playlist?list=' + listId + '&sort=latest';
+        unloading = false;
         queueStopFlag = false;
+        acquireQueueLock(true);
         saveQueue({ phase: 'collectList', qid: 'l' + Date.now() + '-' + Math.floor(Math.random() * 1e6), base: base, page: 1, seen: {}, items: [] });
         continueListCollect();
     }
 
     // 执行/续传「系列视频收集」队列（翻页收集整个 playlist）
     function continueListCollect() {
+        if (unloading) return;
         var q = loadQueue();
         if (!q || q.phase !== 'collectList') return;
         if (q.stopped) { clearQueue(); log('已取消系列列表收集', true); return; }
         if (collectRunning === q.qid) return;   // 同队列已在收集 → 跳过（新队列会由旧链 qid 检测放行）
+        if (!acquireQueueLock(false)) return;
         var qid = q.qid;
         collectRunning = q.qid;
+        startLockHeartbeat();
         log('开始获取系列全部视频: ' + q.base);
         toast('正在获取系列视频列表…');
         function step() {
             var cur = loadQueue();
-            if (queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/队列被替换：立即终止
+            if (unloading || queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.base + '&page=' + q.page;
-            return gmFetch(url).then(function (html) {
+            return gmFetchWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
-                if (queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/替换：丢弃本页
+                if (unloading || queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
                 var videos = collectPageVideos(doc);
                 var fresh = 0;
                 videos.forEach(function (v) {
                     if (!q.seen[v.id]) { q.seen[v.id] = 1; q.items.push(v); fresh++; }
                 });
-                saveQueue(q);
                 log('系列第 ' + q.page + ' 页: ' + videos.length + ' 个视频' + (fresh < videos.length ? '（无新增，停止）' : ''));
-                if (queueStopFlag || !loadQueue() || loadQueue().qid !== qid) return [];
-                if (fresh === 0 || videos.length === 0 || q.page >= MAX_AUTHOR_PAGES) return q.items;
+                if (unloading || queueStopFlag || !loadQueue() || loadQueue().qid !== qid) return [];
+                if (fresh === 0 || videos.length === 0 || q.page >= MAX_AUTHOR_PAGES) {
+                    saveQueue(q);
+                    return q.items;
+                }
                 q.page++;
+                saveQueue(q);   // 先推进页码再落盘，防止刷新后重复抓同一页误判 fresh===0
+                refreshQueueLock();
                 var next = step();
                 return cfg.throttle ? delay(cfg.throttleSec * 1000).then(function () { return next; }) : next;
             });
         }
         step().then(function (items) {
             if (collectRunning === qid) collectRunning = '';
+            if (unloading) { stopLockHeartbeat(); return; }
             var cur = loadQueue();
-            if (!cur) return;                      // 队列已被清除
+            if (!cur) { releaseQueueLock(); return; }                      // 队列已被清除
             if (cur.qid !== qid) return;           // 队列已被新收集/新任务替换：本链失效，静默退出，不碰新队列
             if (queueStopFlag) { clearQueue(); log('已取消系列列表收集', true); return; }
             if (!items.length) { clearQueue(); toast('该系列没有可下载的视频'); return; }
@@ -1879,6 +3150,9 @@
             startBatch(items);
         }).catch(function (e) {
             if (collectRunning === qid) collectRunning = '';
+            stopLockHeartbeat();
+            if (unloading || (e && e.aborted)) return;
+            releaseQueueLock();
             log('✗ 获取系列视频失败: ' + e.message + '（进度已保留，稍后自动重试）', true);
             toast('获取系列视频失败，稍后自动重试');
         });
@@ -1890,69 +3164,144 @@
 
     function injectStyle() {
         var css = [
-            '#h1dl-rail{position:fixed;right:0;top:50%;transform:translateY(-50%);z-index:99999;font-family:sans-serif;}',
-            '#h1dl-rail .h1dl-rail-handle{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;width:42px;min-height:160px;padding:16px 0 20px;background:linear-gradient(180deg,#e04a6f,#b83a58);color:#fff;border-radius:14px 0 0 14px;cursor:pointer;box-shadow:-3px 0 16px rgba(0,0,0,.5);user-select:none;transition:width .18s ease;}',
-            '#h1dl-rail .h1dl-rail-handle:hover{width:50px;}',
-            '#h1dl-rail .h1dl-rail-handle .h1dl-ch{display:block;font-size:20px;font-weight:bold;line-height:1;letter-spacing:0;text-shadow:0 1px 2px rgba(0,0,0,.35);}',
-            '#h1dl-rail .h1dl-rail-badge{position:absolute;top:-11px;left:50%;transform:translateX(-50%);background:#fff;color:#e04a6f;font-size:13px;font-weight:bold;min-width:22px;height:22px;line-height:22px;text-align:center;border-radius:11px;padding:0 5px;display:none;box-shadow:0 1px 5px rgba(0,0,0,.45);}',
+            /* 贴合 hanime1.me 原生暗灰底色与克制绯红强调色（按钮高度/圆角默认 36px 胶囊，贴边时自动同步原生按钮尺寸） */
+            ':root{--h1-accent:#d93b58;--h1-accent2:#b82a45;--h1-accent-glow:rgba(217,59,88,.24);--h1-bg:rgba(24,24,27,.95);--h1-surface:#202024;--h1-card:rgba(255,255,255,.035);--h1-border:rgba(255,255,255,.1);--h1-text:#eaeaea;--h1-muted:#9b9ba3;--h1-btn-h:36px;--h1-btn-r:999px;--h1-btn-fs:13px;--h1-font:system-ui,-apple-system,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;}',
+
+            /* 右侧悬浮工具栏 */
+            '#h1dl-rail{position:fixed;right:0;top:50%;transform:translateY(-50%);z-index:99999;font-family:var(--h1-font);}',
+            '#h1dl-rail .h1dl-rail-handle{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:5px;width:36px;min-height:132px;padding:14px 0;background:linear-gradient(180deg,var(--h1-accent),var(--h1-accent2));color:#fff;border-radius:12px 0 0 12px;border:1px solid rgba(255,255,255,.16);border-right:none;cursor:pointer;box-shadow:-3px 4px 18px rgba(0,0,0,.5);user-select:none;transition:width .18s ease,box-shadow .18s ease;}',
+            '#h1dl-rail .h1dl-rail-handle:hover{width:42px;box-shadow:-5px 6px 22px rgba(0,0,0,.58);}',
+            '#h1dl-rail .h1dl-rail-handle .h1dl-ch{display:block;font-size:14px;font-weight:700;line-height:1.1;letter-spacing:0;text-shadow:0 1px 2px rgba(0,0,0,.3);}',
+            '#h1dl-rail .h1dl-rail-badge{position:absolute;top:-10px;left:-6px;background:#fff;color:var(--h1-accent2);font-size:11.5px;font-weight:800;min-width:20px;height:20px;line-height:20px;text-align:center;border-radius:999px;padding:0 5px;display:none;box-shadow:0 2px 8px rgba(0,0,0,.45),0 0 0 2px var(--h1-accent);}',
             '#h1dl-rail .h1dl-rail-badge:not(:empty){display:block;}',
-            '#h1dl-rail .h1dl-rail-panel{position:absolute;right:42px;top:50%;transform:translateY(-50%) translateX(12px);opacity:0;visibility:hidden;transition:transform .22s ease,opacity .22s ease,visibility .22s;display:flex;flex-direction:column;gap:7px;background:rgba(20,20,28,.95);border:1px solid rgba(255,255,255,.15);border-radius:12px;padding:12px;width:180px;box-sizing:border-box;box-shadow:0 4px 22px rgba(0,0,0,.55);backdrop-filter:blur(6px);}',
-            '#h1dl-rail:hover .h1dl-rail-panel,#h1dl-rail.h1dl-open .h1dl-rail-panel{transform:translateY(-50%) translateX(0);opacity:1;visibility:visible;}',
-            '#h1dl-rail .h1dl-rail-title{color:#ff7b9c;font-size:13px;font-weight:bold;text-align:center;margin-bottom:2px;}',
-            '#h1dl-rail button{width:100%;background:#333;border:1px solid #555;color:#eee;border-radius:7px;padding:8px 10px;font-size:13px;cursor:pointer;white-space:nowrap;}',
-            '#h1dl-rail button:hover{background:#444;}',
-            '#h1dl-rail .h1dl-tb-main{background:#e04a6f;border-color:#e04a6f;color:#fff;font-weight:bold;}',
-            '#h1dl-rail .h1dl-tb-main:hover{background:#f05a7f;}',
+            '#h1dl-rail .h1dl-rail-panel{position:absolute;right:42px;top:50%;transform:translateY(-50%) translateX(10px) scale(.97);opacity:0;visibility:hidden;transition:transform .2s ease,opacity .18s ease,visibility .18s;display:flex;flex-direction:column;gap:7px;background:var(--h1-bg);border:1px solid var(--h1-border);border-radius:12px;padding:12px;width:190px;box-sizing:border-box;box-shadow:0 12px 32px rgba(0,0,0,.62);backdrop-filter:blur(12px);}',
+            '#h1dl-rail:hover .h1dl-rail-panel,#h1dl-rail.h1dl-open .h1dl-rail-panel{transform:translateY(-50%) translateX(0) scale(1);opacity:1;visibility:visible;}',
+            '#h1dl-rail .h1dl-rail-head{display:flex;align-items:center;justify-content:space-between;gap:6px;padding-bottom:6px;border-bottom:1px solid rgba(255,255,255,.08);}',
+            '#h1dl-rail .h1dl-rail-title{color:var(--h1-text);font-size:13px;font-weight:700;}',
+            '#h1dl-rail button{width:100%;height:34px;box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;gap:4px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);color:var(--h1-text);border-radius:8px;padding:0 10px;font-size:12.5px;font-weight:500;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s,transform .12s;}',
+            '#h1dl-rail button:hover{background:rgba(255,255,255,.12);border-color:rgba(255,255,255,.22);}',
+            '#h1dl-rail button:active{transform:scale(.97);}',
+            '#h1dl-rail .h1dl-tb-main{background:var(--h1-accent);border-color:transparent;color:#fff;font-weight:700;box-shadow:0 3px 10px var(--h1-accent-glow);}',
+            '#h1dl-rail .h1dl-tb-main:hover{background:#e44966;}',
+            '#h1dl-rail .h1dl-tb-ghost{background:transparent;border-color:rgba(255,255,255,.1);color:var(--h1-muted);}',
+            '#h1dl-rail .h1dl-tb-ghost:hover{color:#fff;background:rgba(255,255,255,.06);}',
 
-            '.h1dl-check{position:absolute;top:6px;left:6px;z-index:50;width:26px;height:26px;border-radius:6px;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;cursor:pointer;border:1px solid rgba(255,255,255,.4);}',
-            '.h1dl-check input{width:16px;height:16px;cursor:pointer;margin:0;accent-color:#e04a6f;}',
-            '.h1dl-check.h1dl-checked{background:rgba(224,74,111,.85);border-color:#e04a6f;}',
+            /* 模式徽章 */
+            '.h1dl-mode-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:10.5px;font-weight:600;color:#f38ba0;background:rgba(217,59,88,.14);border:1px solid rgba(217,59,88,.28);white-space:nowrap;}',
 
-            '#h1dl-watch-panel,#h1dl-user-panel,#h1dl-playlist-panel{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0;padding:10px;background:rgba(30,30,40,.6);border:1px solid rgba(255,255,255,.12);border-radius:10px;}',
-            '#h1dl-watch-panel select,#h1dl-user-panel select,#h1dl-playlist-panel select{background:#2a2a35;color:#eee;border:1px solid #555;border-radius:6px;padding:5px 8px;}',
-            '.h1dl-wp-label{color:#ccc;font-size:13px;}',
-            '.h1dl-warn{color:#ffb84d;font-size:13px;}',
+            /* 视频卡片勾选框 */
+            '.h1dl-check{position:absolute;top:7px;left:7px;z-index:50;width:26px;height:26px;border-radius:7px;background:rgba(20,20,24,.72);backdrop-filter:blur(4px);display:flex;align-items:center;justify-content:center;cursor:pointer;border:1.5px solid rgba(255,255,255,.45);box-shadow:0 2px 6px rgba(0,0,0,.45);transition:transform .14s ease,background .15s,border-color .15s;}',
+            '.h1dl-check:hover{transform:scale(1.07);border-color:#fff;}',
+            '.h1dl-check input{width:15px;height:15px;cursor:pointer;margin:0;accent-color:var(--h1-accent);}',
+            '.h1dl-check.h1dl-checked{background:var(--h1-accent);border-color:rgba(255,255,255,.85);box-shadow:0 2px 10px var(--h1-accent-glow);}',
 
-            '.h1dl-btn-main{background:#e04a6f;border:none;color:#fff;border-radius:6px;padding:7px 14px;font-size:13px;font-weight:bold;cursor:pointer;}',
-            '.h1dl-btn-main:hover{background:#f05a7f;}',
-            '.h1dl-btn-ghost{background:transparent;border:1px solid #666;color:#ccc;border-radius:6px;padding:7px 12px;font-size:13px;cursor:pointer;}',
-            '.h1dl-btn-ghost:hover{border-color:#999;color:#fff;}',
+            /* 视频播放页 / 作者页 / 系列页操作条（贴在订阅/分享/排序按钮旁时为无框紧凑行内组，自动对齐高度与圆角） */
+            '#h1dl-watch-panel:not(.h1dl-inline-group),#h1dl-user-panel:not(.h1dl-inline-group),#h1dl-playlist-panel:not(.h1dl-inline-group){width:fit-content;max-width:100%;box-sizing:border-box;grid-column:1 / -1;display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:10px 0 12px;padding:6px 8px;background:var(--h1-surface);border:1px solid rgba(255,255,255,.1);border-radius:12px;box-shadow:0 4px 14px rgba(0,0,0,.26);font-family:var(--h1-font);}',
+            '#h1dl-watch-panel.h1dl-inline-group,#h1dl-user-panel.h1dl-inline-group,#h1dl-playlist-panel.h1dl-inline-group{display:inline-flex;align-items:center;gap:6px;margin-left:8px;max-width:100%;vertical-align:middle;flex-wrap:wrap;font-family:var(--h1-font);}',
+            '.h1dl-wp-qwrap{display:inline-flex;align-items:center;height:var(--h1-btn-h);box-sizing:border-box;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);border-radius:var(--h1-btn-r);padding:0 10px;margin:0;}',
+            '#h1dl-watch-panel select,#h1dl-user-panel select,#h1dl-playlist-panel select{width:auto !important;height:calc(var(--h1-btn-h) - 2px) !important;min-height:0 !important;background:transparent !important;color:var(--h1-text) !important;border:none !important;outline:none !important;box-shadow:none !important;font-size:var(--h1-btn-fs) !important;font-weight:600;padding:0 2px !important;margin:0 !important;cursor:pointer;line-height:1 !important;display:inline-block !important;box-sizing:border-box !important;}',
+            '#h1dl-watch-panel select option{background:#202024;color:#eaeaea;}',
+            '.h1dl-warn{color:#f5b942;font-size:12.5px;font-weight:500;}',
 
-            '#h1dl-log{position:fixed;left:16px;bottom:16px;z-index:99998;width:480px;max-width:calc(100vw - 32px);max-height:320px;background:rgba(15,15,22,.94);border:1px solid rgba(255,255,255,.15);border-radius:10px;overflow:hidden;font-size:12px;box-shadow:0 4px 20px rgba(0,0,0,.5);}',
-            '#h1dl-log .h1dl-log-head{padding:6px 10px;color:#ff7b9c;font-weight:bold;display:flex;justify-content:space-between;align-items:center;background:rgba(255,255,255,.04);}',
-            '#h1dl-log .h1dl-log-head b.h1dl-stat-ok{color:#7bffa0;}',
-            '#h1dl-log .h1dl-log-head b.h1dl-stat-err{color:#ff7b7b;}',
-            '#h1dl-log .h1dl-log-clear,#h1dl-log .h1dl-log-toggle{cursor:pointer;color:#888;font-weight:normal;}',
-            '#h1dl-log .h1dl-log-stop{cursor:pointer;color:#ff9b7b;font-weight:normal;}',
-            '#h1dl-log .h1dl-log-stop:hover{color:#ff7b5b;}',
-            '#h1dl-log .h1dl-log-clearq{cursor:pointer;color:#ffb84d;font-weight:normal;}',
-            '#h1dl-log .h1dl-log-clearq:hover{color:#ffd27a;}',
-            '#h1dl-log .h1dl-log-zip{cursor:pointer;color:#7bffa0;font-weight:normal;}',
-            '#h1dl-log .h1dl-log-zip:hover{color:#a0ffc0;}',
-            '#h1dl-log .h1dl-log-clear:hover,#h1dl-log .h1dl-log-toggle:hover{color:#ccc;}',
-            '#h1dl-log .h1dl-log-body{max-height:260px;overflow-y:auto;padding:6px 10px;color:#888;line-height:1.6;}',
+            /* 通用按钮（高度/圆角/字号统一跟随 --h1-btn-*，与订阅按钮视觉等大协调） */
+            '.h1dl-btn-main{height:var(--h1-btn-h) !important;min-height:0 !important;margin:0 !important;box-sizing:border-box !important;display:inline-flex !important;align-items:center;justify-content:center;gap:4px;background:var(--h1-accent);border:1px solid transparent;color:#fff;border-radius:var(--h1-btn-r);padding:0 14px !important;font-size:var(--h1-btn-fs) !important;font-weight:600;line-height:1 !important;cursor:pointer;white-space:nowrap;box-shadow:0 2px 8px var(--h1-accent-glow);transition:background .15s,transform .12s;font-family:var(--h1-font);}',
+            '.h1dl-btn-main:hover{background:#e44966;}',
+            '.h1dl-btn-main:active{transform:scale(.98);}',
+            '.h1dl-btn-ghost{height:var(--h1-btn-h) !important;min-height:0 !important;margin:0 !important;box-sizing:border-box !important;display:inline-flex !important;align-items:center;justify-content:center;gap:4px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.16);color:#e2e2e8;border-radius:var(--h1-btn-r);padding:0 13px !important;font-size:var(--h1-btn-fs) !important;font-weight:500;line-height:1 !important;cursor:pointer;white-space:nowrap;transition:background .15s,border-color .15s,color .15s;font-family:var(--h1-font);}',
+            '.h1dl-btn-ghost:hover{background:rgba(255,255,255,.13);border-color:rgba(255,255,255,.28);color:#fff;}',
+            '.h1dl-btn-icon{width:var(--h1-btn-h) !important;padding:0 !important;font-size:15px !important;}',
+            '.h1dl-btn-pill{background:rgba(217,59,88,.12);border:1px solid rgba(217,59,88,.32);color:#f38ba0;border-radius:999px;padding:4px 11px;font-size:11.5px;font-weight:600;cursor:pointer;transition:background .15s,color .15s,border-color .15s;font-family:var(--h1-font);}',
+            '.h1dl-btn-pill:hover{background:rgba(217,59,88,.24);color:#fff;border-color:var(--h1-accent);}',
+
+            /* 日志面板（贴近底部轻悬浮） */
+            '#h1dl-log{position:fixed;left:16px;bottom:6px;z-index:99998;width:500px;max-width:calc(100vw - 32px);max-height:330px;background:var(--h1-bg);border:1px solid var(--h1-border);border-radius:10px;overflow:hidden;font-size:12px;font-family:var(--h1-font);box-shadow:0 6px 24px rgba(0,0,0,.55);backdrop-filter:blur(12px);}',
+            '#h1dl-log .h1dl-log-head{padding:8px 12px;color:#f38ba0;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(255,255,255,.035);border-bottom:1px solid rgba(255,255,255,.07);}',
+            '#h1dl-log .h1dl-log-head b.h1dl-stat-ok{color:#4ade80;}',
+            '#h1dl-log .h1dl-log-head b.h1dl-stat-err{color:#f87171;}',
+            '#h1dl-log .h1dl-log-clear,#h1dl-log .h1dl-log-toggle{cursor:pointer;color:var(--h1-muted);font-weight:500;transition:color .15s;}',
+            '#h1dl-log .h1dl-log-stop{cursor:pointer;color:#fb923c;font-weight:600;}',
+            '#h1dl-log .h1dl-log-stop:hover{color:#fdba74;}',
+            '#h1dl-log .h1dl-log-clearq{cursor:pointer;color:#fbbf24;font-weight:500;}',
+            '#h1dl-log .h1dl-log-clearq:hover{color:#fde68a;}',
+            '#h1dl-log .h1dl-log-zip{cursor:pointer;color:#4ade80;font-weight:500;}',
+            '#h1dl-log .h1dl-log-zip:hover{color:#86efac;}',
+            '#h1dl-log .h1dl-log-clear:hover,#h1dl-log .h1dl-log-toggle:hover{color:#fff;}',
+            '#h1dl-log .h1dl-log-body{max-height:260px;overflow-y:auto;padding:8px 12px;color:#a8a8b2;line-height:1.65;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;}',
             '#h1dl-log .h1dl-log-line{word-break:break-all;}',
-            '#h1dl-log .h1dl-log-line.h1dl-prog{color:#ffd27a;}',
-            '#h1dl-log .h1dl-log-line.h1dl-ok{color:#7bffa0;font-weight:bold;}',
-            '#h1dl-log .h1dl-log-line.h1dl-err{color:#ff7b7b;}',
+            '#h1dl-log .h1dl-log-line.h1dl-prog{color:#fcd34d;font-weight:600;}',
+            '#h1dl-log .h1dl-log-line.h1dl-ok{color:#4ade80;font-weight:600;}',
+            '#h1dl-log .h1dl-log-line.h1dl-err{color:#f87171;}',
             '#h1dl-log.h1dl-collapsed .h1dl-log-body{display:none;}',
 
-            '.h1dl-toast{position:fixed;top:20px;left:50%;transform:translateX(-50%) translateY(-60px);background:#e04a6f;color:#fff;padding:10px 22px;border-radius:8px;z-index:100000;font-size:14px;opacity:0;transition:all .3s;box-shadow:0 4px 16px rgba(0,0,0,.4);}',
+            /* Toast */
+            '.h1dl-toast{position:fixed;top:22px;left:50%;transform:translateX(-50%) translateY(-60px);background:#232328;color:#fff;padding:10px 20px;border-radius:999px;border:1px solid rgba(217,59,88,.45);z-index:100002;font-size:13px;font-weight:600;font-family:var(--h1-font);opacity:0;transition:all .26s ease;box-shadow:0 8px 26px rgba(0,0,0,.5);max-width:calc(100vw - 32px);text-align:center;}',
             '.h1dl-toast.h1dl-toast-in{opacity:1;transform:translateX(-50%) translateY(0);}',
 
-            '#h1dl-settings{position:fixed;inset:0;z-index:100001;display:flex;align-items:center;justify-content:center;}',
-            '#h1dl-settings .h1dl-mask{position:absolute;inset:0;background:rgba(0,0,0,.6);}',
-            '#h1dl-settings .h1dl-dialog{position:relative;width:460px;max-width:92vw;max-height:86vh;overflow-y:auto;background:#1c1c26;border:1px solid #444;border-radius:12px;padding:20px;color:#eee;}',
-            '#h1dl-settings h3{margin:0 0 14px;color:#ff7b9c;}',
-            '#h1dl-settings .h1dl-row{display:flex;flex-direction:column;gap:4px;margin-bottom:12px;font-size:13px;color:#ccc;}',
-            '#h1dl-settings input,#h1dl-settings select{background:#12121a;border:1px solid #555;color:#eee;border-radius:6px;padding:7px 9px;font-size:13px;outline:none;}',
-            '#h1dl-settings input:focus,#h1dl-settings select:focus{border-color:#e04a6f;}',
-            '#h1dl-settings .h1dl-chk{display:flex;align-items:flex-start;gap:8px;font-size:13px;color:#ccc;line-height:1.5;cursor:pointer;}',
-            '#h1dl-settings .h1dl-chk input{margin-top:2px;accent-color:#e04a6f;width:15px;height:15px;padding:0;flex:none;}',
-            '#h1dl-settings .h1dl-hint{font-size:11px;color:#888;margin-bottom:14px;line-height:1.6;}',
-            '#h1dl-settings .h1dl-exp{margin:2px 0 10px;padding-top:12px;border-top:1px dashed #555;color:#ff9b7b;font-size:12px;font-weight:bold;}',
-            '#h1dl-settings input:disabled,#h1dl-settings select:disabled{opacity:.45;cursor:not-allowed;}',
-            '#h1dl-settings .h1dl-btns{display:flex;gap:8px;}'
+            /* 设置弹窗 */
+            '@keyframes h1dlPop{from{opacity:0;transform:translateY(8px) scale(.98);}to{opacity:1;transform:translateY(0) scale(1);}}',
+            '#h1dl-settings{position:fixed;inset:0;z-index:100001;display:flex;align-items:center;justify-content:center;font-family:var(--h1-font);padding:14px;box-sizing:border-box;}',
+            '#h1dl-settings .h1dl-mask{position:absolute;inset:0;background:rgba(0,0,0,.68);backdrop-filter:blur(4px);}',
+            '#h1dl-settings .h1dl-dialog{position:relative;width:540px;max-width:100%;max-height:88vh;max-height:88dvh;display:flex;flex-direction:column;background:var(--h1-bg);border:1px solid rgba(255,255,255,.12);border-radius:14px;color:var(--h1-text);box-shadow:0 20px 56px rgba(0,0,0,.72);overflow:hidden;animation:h1dlPop .18s ease;}',
+            '#h1dl-settings .h1dl-dlg-head{display:flex;align-items:center;justify-content:space-between;padding:15px 18px 13px;border-bottom:1px solid rgba(255,255,255,.08);background:rgba(255,255,255,.025);}',
+            '#h1dl-settings .h1dl-dlg-brand{display:flex;align-items:center;gap:11px;}',
+            '#h1dl-settings .h1dl-dlg-icon{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-size:16px;font-weight:800;color:#fff;background:linear-gradient(135deg,var(--h1-accent),var(--h1-accent2));flex:none;}',
+            '#h1dl-settings h3{margin:0;font-size:15px;font-weight:700;color:#fff;display:flex;align-items:center;gap:8px;}',
+            '#h1dl-settings .h1dl-ver-pill{font-size:10.5px;font-weight:700;padding:2px 7px;border-radius:999px;background:rgba(217,59,88,.16);color:#f38ba0;border:1px solid rgba(217,59,88,.3);}',
+            '#h1dl-settings .h1dl-dlg-sub{font-size:11.5px;color:var(--h1-muted);margin-top:2px;}',
+            '#h1dl-settings .h1dl-icon-btn{width:30px;height:30px;border-radius:8px;border:1px solid rgba(255,255,255,.1);background:rgba(255,255,255,.04);color:var(--h1-muted);font-size:13px;cursor:pointer;display:flex;align-items:center;justify-content:center;transition:all .15s;}',
+            '#h1dl-settings .h1dl-icon-btn:hover{background:rgba(255,255,255,.12);color:#fff;}',
+            '#h1dl-settings .h1dl-dlg-body{flex:1;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:14px 18px;display:flex;flex-direction:column;gap:12px;}',
+            '#h1dl-settings .h1dl-dlg-body::-webkit-scrollbar{width:6px;}',
+            '#h1dl-settings .h1dl-dlg-body::-webkit-scrollbar-thumb{background:rgba(255,255,255,.15);border-radius:999px;}',
+            '#h1dl-settings .h1dl-card{background:var(--h1-card);border:1px solid rgba(255,255,255,.08);border-radius:11px;padding:13px;display:flex;flex-direction:column;gap:10px;}',
+            '#h1dl-settings .h1dl-card-hd{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12.5px;font-weight:700;color:#f38ba0;}',
+            '#h1dl-settings .h1dl-grid-2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}',
+            '#h1dl-settings .h1dl-row{display:flex;flex-direction:column;gap:5px;margin:0;font-size:12px;color:var(--h1-muted);}',
+            '#h1dl-settings .h1dl-row>span{font-weight:500;}',
+            '#h1dl-settings input:not([type="checkbox"]),#h1dl-settings select{width:100%;box-sizing:border-box;background:#141417;border:1px solid rgba(255,255,255,.13);color:var(--h1-text);border-radius:8px;padding:8px 10px;font-size:12.5px;outline:none;transition:border-color .15s,box-shadow .15s;}',
+            '#h1dl-settings input:not([type="checkbox"]):focus,#h1dl-settings select:focus{border-color:var(--h1-accent);box-shadow:0 0 0 2px rgba(217,59,88,.18);}',
+            '#h1dl-settings input:disabled,#h1dl-settings select:disabled{opacity:.42;cursor:not-allowed;}',
+            '#h1dl-settings .h1dl-callout{font-size:11.5px;line-height:1.65;color:#d4d4dc;background:rgba(217,59,88,.08);border:1px solid rgba(217,59,88,.22);border-radius:8px;padding:9px 11px;}',
+            '#h1dl-settings code{background:rgba(255,255,255,.08);padding:1px 5px;border-radius:4px;font-size:11px;color:#f5b7c6;}',
+            '#h1dl-settings .h1dl-chips{display:flex;align-items:center;flex-wrap:wrap;gap:5px;margin-top:6px;}',
+            '#h1dl-settings .h1dl-chip-label{font-size:11px;color:var(--h1-muted);}',
+            '#h1dl-settings .h1dl-chip{background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.12);color:#e0e0e6;border-radius:6px;padding:2px 7px;font-size:11px;font-family:ui-monospace,Consolas,monospace;cursor:pointer;transition:all .14s;}',
+            '#h1dl-settings .h1dl-chip:hover{background:rgba(217,59,88,.2);border-color:var(--h1-accent);color:#fff;}',
+            '#h1dl-settings .h1dl-hint{font-size:11.5px;color:var(--h1-muted);margin:0;line-height:1.6;}',
+            '#h1dl-settings .h1dl-switch-row{display:flex;align-items:center;justify-content:space-between;gap:12px;cursor:pointer;padding:3px 0;}',
+            '#h1dl-settings .h1dl-sw-text{display:flex;flex-direction:column;gap:2px;}',
+            '#h1dl-settings .h1dl-sw-text b{font-size:12.5px;font-weight:600;color:var(--h1-text);}',
+            '#h1dl-settings .h1dl-sw-text small{font-size:11px;color:var(--h1-muted);line-height:1.45;}',
+            '#h1dl-settings .h1dl-tag{font-style:normal;font-size:10px;padding:1px 6px;border-radius:999px;background:rgba(255,255,255,.1);color:#d4d4dc;margin-left:4px;}',
+            '#h1dl-settings .h1dl-switch{position:relative;display:inline-block;width:38px;height:22px;flex:none;}',
+            '#h1dl-settings .h1dl-switch input{opacity:0;width:0;height:0;position:absolute;}',
+            '#h1dl-settings .h1dl-slider{position:absolute;inset:0;background:rgba(255,255,255,.16);border-radius:999px;transition:background .18s;}',
+            '#h1dl-settings .h1dl-slider:before{content:"";position:absolute;width:16px;height:16px;left:3px;top:3px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.4);transition:transform .18s ease;}',
+            '#h1dl-settings .h1dl-switch input:checked + .h1dl-slider{background:var(--h1-accent);}',
+            '#h1dl-settings .h1dl-switch input:checked + .h1dl-slider:before{transform:translateX(16px);}',
+            '#h1dl-settings .h1dl-exp-box{margin-top:4px;padding:11px;border-radius:9px;background:rgba(245,158,11,.06);border:1px dashed rgba(245,158,11,.3);display:flex;flex-direction:column;gap:10px;}',
+            '#h1dl-settings .h1dl-exp-title{color:#f5b942;font-size:12px;font-weight:700;}',
+            '#h1dl-settings .h1dl-dlg-foot{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:12px 18px;border-top:1px solid rgba(255,255,255,.08);background:rgba(0,0,0,.22);}',
+            '#h1dl-settings .h1dl-foot-tip{font-size:11px;color:var(--h1-muted);}',
+            '#h1dl-settings .h1dl-btns{display:flex;gap:8px;}',
+            '#h1dl-settings .h1dl-btn-main,#h1dl-settings .h1dl-btn-ghost{--h1-btn-h:34px;--h1-btn-r:8px;}',
+
+            /* 手机端 / 窄屏兼容优化 */
+            '@media (max-width:600px){',
+            '  #h1dl-rail .h1dl-rail-handle{width:32px;min-height:112px;padding:10px 0;}',
+            '  #h1dl-rail .h1dl-rail-handle .h1dl-ch{font-size:13px;}',
+            '  #h1dl-rail .h1dl-rail-panel{right:38px;width:176px;max-width:calc(100vw - 52px);padding:10px;}',
+            '  #h1dl-log{left:8px;right:8px;bottom:4px;width:auto;max-width:none;}',
+            '  #h1dl-log .h1dl-log-head{font-size:11.5px;padding:7px 10px;}',
+            '  #h1dl-settings{padding:8px;}',
+            '  #h1dl-settings .h1dl-grid-2{grid-template-columns:1fr;}',
+            '  #h1dl-settings .h1dl-foot-tip{display:none;}',
+            '  #h1dl-settings .h1dl-dlg-foot{justify-content:flex-end;}',
+            '  #h1dl-watch-panel:not(.h1dl-inline-group),#h1dl-user-panel:not(.h1dl-inline-group),#h1dl-playlist-panel:not(.h1dl-inline-group){width:100%;padding:8px;gap:6px;}',
+            '  #h1dl-watch-panel.h1dl-inline-group,#h1dl-user-panel.h1dl-inline-group,#h1dl-playlist-panel.h1dl-inline-group{margin-left:0;margin-top:6px;width:100%;}',
+            '  #h1dl-watch-panel .h1dl-wp-qwrap{flex:0 0 auto;}',
+            '  #h1dl-watch-panel .h1dl-btn-main,#h1dl-watch-panel .h1dl-btn-ghost:not(.h1dl-btn-icon),#h1dl-user-panel .h1dl-btn-main,#h1dl-playlist-panel .h1dl-btn-main{flex:1 1 auto;}',
+            '}'
         ].join('\n');
         var style = document.createElement('style');
         style.textContent = css;
@@ -1977,6 +3326,43 @@
         GM_registerMenuCommand('继续批量任务（恢复中断的队列）', resumeQueue);
         GM_registerMenuCommand('停止批量任务（保留进度）', stopQueue);
         GM_registerMenuCommand('清空批量队列（删除全部进度）', clearQueueTask);
+
+        // 页面跳转/刷新保护：卸载前标记 unloading、立即释放跨标签锁并中止在途请求，
+        // 避免在途请求被浏览器取消时触发 onerror/onabort 被误记为失败并写死进队列。
+        window.addEventListener('beforeunload', function () {
+            unloading = true;
+            releaseQueueLock();
+            clearTimeout(unloadResetTimer);
+            unloadResetTimer = setTimeout(function () { unloading = false; }, 5000);
+        });
+        window.addEventListener('pagehide', function () {
+            clearTimeout(unloadResetTimer);
+            unloading = true;
+            releaseQueueLock();
+            abortAllXhrs();
+        });
+        window.addEventListener('pageshow', function (e) {
+            clearTimeout(unloadResetTimer);
+            unloading = false;
+            if (e && e.persisted) {
+                syncCompletedCheckboxes();
+                setTimeout(autoResume, 300);
+            }
+        });
+        // 原执行标签页关闭后，切回本标签页自动接力续传并同步跨页勾选状态
+        document.addEventListener('visibilitychange', function () {
+            if (document.visibilityState === 'visible') {
+                syncSelectionFromStore();
+                setTimeout(autoResume, 300);
+            }
+        });
+        window.addEventListener('focus', function () {
+            syncSelectionFromStore();
+            setTimeout(autoResume, 300);
+        });
+
+        // 清理超过 24 小时的过期浏览器断点续传分片缓存
+        setTimeout(function () { dlCache.cleanup(24 * 3600 * 1000); }, 3000);
 
         // 跨页续传：页面加载时检测未完成的队列并自动恢复
         setTimeout(autoResume, 600);

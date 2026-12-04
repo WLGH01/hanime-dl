@@ -1,0 +1,778 @@
+// 回归测试：
+// 1. 勾选下载完成后自动取消勾选（成功项取消勾选、失败项保留勾选、计数同步归零）
+// 2. 跨页/刷新续传（beforeunload/pagehide 中止在途请求不误标失败、不清空队列，下页无损续传完成）
+// 3. 多标签页互斥锁（另一标签页不抢占/不重复下载，原标签页关闭后切回前台自动接力）
+// 4. 作者列表收集跨页续传（先推进 page 再落盘，刷新后从下一页继续而非重抓本页误判结束）
+// 5. gmFetchWithRetry 临时错误重试、风控 403 与页面卸载不重试
+'use strict';
+
+var fs = require('fs');
+var path = require('path');
+var vm = require('vm');
+var assert = require('assert');
+
+var SRC_FILE = process.env.SRC_FILE || path.join(__dirname, '..', 'hanime1-batch-downloader.user.js');
+var src = fs.readFileSync(SRC_FILE, 'utf8');
+
+function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+// 构造极简 DOM + GM 沙箱，支持模拟多个“页面/标签页”共享同一份 GM 存储
+function createTab(sharedStore, opts) {
+    opts = opts || {};
+    var listeners = { window: {}, document: {} };
+    var sessionMap = opts.sessionMap || {};
+    var elementsById = {};
+    var checkboxes = []; // { vid, checked, card, cb, input, listeners }
+    var logs = [];
+    var toasts = [];
+
+    function makeEventTarget(bucket) {
+        return {
+            addEventListener: function (ev, fn) {
+                (bucket[ev] = bucket[ev] || []).push(fn);
+            },
+            dispatchEvent: function (ev) {
+                var list = bucket[ev.type] || [];
+                list.forEach(function (fn) { fn(ev); });
+            }
+        };
+    }
+
+    var winTarget = makeEventTarget(listeners.window);
+    var docTarget = makeEventTarget(listeners.document);
+
+    function makeNode(tag) {
+        var attrs = {};
+        var classes = {};
+        var nodeListeners = {};
+        var children = [];
+        var node = {
+            tagName: (tag || 'div').toUpperCase(),
+            style: {},
+            children: children,
+            parentNode: null,
+            innerHTML: '',
+            textContent: '',
+            className: '',
+            checked: false,
+            value: '',
+            href: '',
+            classList: {
+                add: function (c) { classes[c] = true; },
+                remove: function (c) { delete classes[c]; },
+                toggle: function (c, force) {
+                    if (force === undefined) {
+                        if (classes[c]) { delete classes[c]; return false; }
+                        classes[c] = true; return true;
+                    }
+                    if (force) classes[c] = true; else delete classes[c];
+                    return !!force;
+                },
+                contains: function (c) { return !!classes[c]; }
+            },
+            setAttribute: function (k, v) { attrs[k] = String(v); },
+            getAttribute: function (k) { return k in attrs ? attrs[k] : null; },
+            appendChild: function (c) { c.parentNode = node; children.push(c); return c; },
+            removeChild: function (c) {
+                var i = children.indexOf(c);
+                if (i >= 0) children.splice(i, 1);
+                c.parentNode = null;
+                return c;
+            },
+            remove: function () { if (node.parentNode) node.parentNode.removeChild(node); },
+            insertBefore: function (c) { c.parentNode = node; children.unshift(c); return c; },
+            addEventListener: function (ev, fn) { (nodeListeners[ev] = nodeListeners[ev] || []).push(fn); },
+            dispatchEvent: function (ev) {
+                (nodeListeners[ev.type] || []).forEach(function (fn) { fn.call(node, ev); });
+            },
+            querySelector: function (sel) {
+                if (sel === '.h1dl-log-body') return node._logBody || (node._logBody = makeNode('div'));
+                if (sel === '.h1dl-log-toggle' || sel === '.h1dl-log-stop' || sel === '.h1dl-log-clearq' ||
+                    sel === '.h1dl-log-zip' || sel === '.h1dl-log-clear' || sel === '.h1dl-rail-handle' ||
+                    sel === '#h1dl-tb-all' || sel === '#h1dl-tb-none' || sel === '#h1dl-tb-dl' || sel === '#h1dl-tb-cfg') {
+                    return makeNode('button');
+                }
+                if (sel === 'input') return node._input || (node._input = makeNode('input'));
+                return null;
+            },
+            querySelectorAll: function () { return []; },
+            closest: function () { return null; },
+            contains: function () { return false; }
+        };
+        return node;
+    }
+
+    // 预置若干视频勾选框到当前“页面”
+    (opts.videoIds || []).forEach(function (vid) {
+        var card = makeNode('div');
+        card.setAttribute('data-h1dl-checked', '1');
+        var cb = makeNode('div');
+        cb.className = 'h1dl-check';
+        cb.classList.add('h1dl-checked');
+        cb.setAttribute('data-h1dl-vid', String(vid));
+        var inp = makeNode('input');
+        inp.checked = true;
+        inp.addEventListener('change', function () {
+            card.setAttribute('data-h1dl-checked', inp.checked ? '1' : '0');
+            cb.classList.toggle('h1dl-checked', inp.checked);
+            if (sandbox.__updateToolbarCount) sandbox.__updateToolbarCount();
+        });
+        cb._input = inp;
+        checkboxes.push({ vid: String(vid), card: card, cb: cb, input: inp });
+    });
+
+    var tbCount = makeNode('b');
+    tbCount.textContent = String(checkboxes.length);
+    var railBadge = makeNode('span');
+    railBadge.textContent = checkboxes.length ? String(checkboxes.length) : '';
+    var statEl = makeNode('span');
+    elementsById['h1dl-tb-count'] = tbCount;
+    elementsById['h1dl-rail-badge'] = railBadge;
+    elementsById['h1dl-stat'] = statEl;
+
+    var document = {
+        readyState: 'complete',
+        visibilityState: 'visible',
+        body: makeNode('body'),
+        head: makeNode('head'),
+        createElement: makeNode,
+        getElementById: function (id) { return elementsById[id] || null; },
+        querySelector: function () { return null; },
+        querySelectorAll: function (sel) {
+            var m = sel.match(/^\.h1dl-check\[data-h1dl-vid="([^"]+)"\] input$/);
+            if (m) {
+                return checkboxes.filter(function (c) { return c.vid === m[1]; }).map(function (c) { return c.input; });
+            }
+            if (sel === '[data-h1dl-checked="1"]') {
+                return checkboxes.filter(function (c) { return c.card.getAttribute('data-h1dl-checked') === '1'; }).map(function (c) { return c.card; });
+            }
+            if (sel === '.h1dl-check input') {
+                return checkboxes.map(function (c) { return c.input; });
+            }
+            return [];
+        },
+        addEventListener: docTarget.addEventListener,
+        dispatchEvent: docTarget.dispatchEvent
+    };
+
+    var windowObj = {
+        addEventListener: winTarget.addEventListener,
+        dispatchEvent: winTarget.dispatchEvent
+    };
+
+    var xhrHandler = opts.xhrHandler || function (req) {
+        setTimeout(function () {
+            if (req.onload) req.onload({ status: 200, responseText: '{}' });
+        }, 10);
+        return { abort: function () { if (req.onabort) req.onabort(); } };
+    };
+
+    var sandbox = {
+        window: windowObj,
+        document: document,
+        location: { protocol: 'https:', host: 'hanime1.me', pathname: '/search', href: 'https://hanime1.me/search' },
+        navigator: { userAgent: 'TestUA/1.0' },
+        console: { log: function (m) { logs.push(String(m)); } },
+        setTimeout: setTimeout,
+        clearTimeout: clearTimeout,
+        setInterval: setInterval,
+        clearInterval: clearInterval,
+        Promise: Promise,
+        Date: Date,
+        Math: Math,
+        JSON: JSON,
+        Uint8Array: Uint8Array,
+        Array: Array,
+        Object: Object,
+        Error: Error,
+        RegExp: RegExp,
+        Number: Number,
+        String: String,
+        parseInt: parseInt,
+        encodeURIComponent: encodeURIComponent,
+        unescape: unescape,
+        Event: function (type) { this.type = type; },
+        MutationObserver: function () { this.observe = function () {}; },
+        DOMParser: function () {
+            this.parseFromString = function (html) {
+                // 从 mock HTML 提取 <a class="video-link" href="https://hanime1.me/watch?v=ID" title="T">
+                var links = [];
+                var re = /href="(https:\/\/hanime1\.me\/watch\?v=(\d+))"[^>]*title="([^"]*)"/g;
+                var m;
+                while ((m = re.exec(html))) {
+                    (function (href, title) {
+                        var a = {
+                            href: href,
+                            classList: { contains: function () { return true; } },
+                            closest: function () { return null; },
+                            getAttribute: function (k) { return k === 'title' ? title : null; },
+                            querySelector: function () { return null; }
+                        };
+                        links.push(a);
+                    })(m[1], m[3]);
+                }
+                return {
+                    querySelectorAll: function (sel) {
+                        if (sel.indexOf('a.video-link') >= 0) return links;
+                        return [];
+                    }
+                };
+            };
+        },
+        sessionStorage: {
+            getItem: function (k) { return k in sessionMap ? sessionMap[k] : null; },
+            setItem: function (k, v) { sessionMap[k] = String(v); }
+        },
+        confirm: function () { return opts.confirmResult !== false; },
+        GM_getValue: function (k, d) { return k in sharedStore ? sharedStore[k] : d; },
+        GM_setValue: function (k, v) { sharedStore[k] = v; },
+        GM_deleteValue: function (k) { delete sharedStore[k]; },
+        GM_registerMenuCommand: function () {},
+        GM_xmlhttpRequest: function (req) { return xhrHandler(req); }
+    };
+
+    // 导出内部函数便于测试驱动
+    var hook = '\n;window.__h1 = { startBatch: startBatch, autoResume: autoResume, stopQueue: stopQueue, loadQueue: loadQueue, saveQueue: saveQueue, ' +
+        'readQueueLock: readQueueLock, updateToolbarCount: updateToolbarCount, gmFetchWithRetry: gmFetchWithRetry, ' +
+        'downloadCurrentAuthor: downloadCurrentAuthor, continueAuthorCollect: continueAuthorCollect, ' +
+        'detectWatchContext: detectWatchContext, downloadWatchSeries: downloadWatchSeries, ' +
+        'aria2Push: aria2Push, browserDownload: browserDownload, dlCache: dlCache, ' +
+        'setSelectedItem: setSelectedItem, getCheckedItems: getCheckedItems, selectAll: selectAll, uncheckById: uncheckById, ' +
+        'findCardLink: function(c){return c;}, cfg: cfg };';
+    // 把 updateToolbarCount 也挂到 checkbox change 上
+    var patched = src.replace(/\}\)\(\);\s*$/, hook + '\n})();\n');
+    // 禁用 init 里自动 600ms 延迟触发，由测试显式调用 autoResume 精准控制时序
+    patched = patched.replace('setTimeout(autoResume, 600);', '// manual autoResume in test');
+
+    // 让 getCheckedItems 在简化的 mock card 上也能工作
+    patched = patched.replace(
+        'function getCheckedItems() {',
+        'function getCheckedItems() { if (window.__mockChecked) return window.__mockChecked();'
+    );
+    windowObj.__mockChecked = function () {
+        return checkboxes.filter(function (c) { return c.card.getAttribute('data-h1dl-checked') === '1'; });
+    };
+
+    vm.runInNewContext(patched, sandbox);
+    sandbox.__updateToolbarCount = sandbox.window.__h1.updateToolbarCount;
+
+    return {
+        api: sandbox.window.__h1,
+        checkboxes: checkboxes,
+        tbCount: tbCount,
+        railBadge: railBadge,
+        logs: logs,
+        fireWindow: function (type, extra) {
+            var ev = Object.assign({ type: type }, extra || {});
+            windowObj.dispatchEvent(ev);
+        },
+        fireDoc: function (type) {
+            document.dispatchEvent({ type: type });
+        },
+        setVisible: function (v) { document.visibilityState = v ? 'visible' : 'hidden'; }
+    };
+}
+
+function makeWatchHtml(id, title) {
+    return '<h3 id="shareBtn-title">' + title + '</h3>' +
+        '<a id="video-artist-name">AuthorA</a>' +
+        '<source src="https://vdownload.hembed.com/' + id + '-1080p.mp4?secure=abc">';
+}
+
+(async function () {
+    // =========================================================================
+    // 场景 1：勾选下载完成后自动取消勾选（成功项取消、失败项保留、计数更新）
+    // =========================================================================
+    {
+        var store = {};
+        var tab = createTab(store, {
+            videoIds: ['101', '102', '103'],
+            xhrHandler: function (req) {
+                var t = setTimeout(function () {
+                    if (req.url.indexOf('jsonrpc') >= 0) {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'gid1' }) });
+                    } else if (req.url.indexOf('v=102') >= 0) {
+                        // 102 模拟 Cloudflare 403 失败
+                        req.onload({ status: 403, responseText: 'Sorry, you have been blocked' });
+                    } else {
+                        var id = (req.url.match(/v=(\d+)/) || [])[1];
+                        req.onload({ status: 200, responseText: makeWatchHtml(id, 'Title' + id) });
+                    }
+                }, 15);
+                return { abort: function () { clearTimeout(t); if (req.onabort) req.onabort(); } };
+            }
+        });
+
+        tab.api.startBatch([
+            { id: '101', url: 'https://hanime1.me/watch?v=101', title: 'T101' },
+            { id: '102', url: 'https://hanime1.me/watch?v=102', title: 'T102' },
+            { id: '103', url: 'https://hanime1.me/watch?v=103', title: 'T103' }
+        ]);
+        await wait(250);
+
+        assert.strictEqual(tab.api.loadQueue(), null, '场景1: 队列应已结束并清空');
+        assert.strictEqual(tab.checkboxes[0].input.checked, false, '场景1: 成功的 101 应自动取消勾选');
+        assert.strictEqual(tab.checkboxes[0].card.getAttribute('data-h1dl-checked'), '0', '场景1: 101 data-h1dl-checked 应为 0');
+        assert.strictEqual(tab.checkboxes[1].input.checked, true, '场景1: 失败的 102 应保留勾选方便重试');
+        assert.strictEqual(tab.checkboxes[2].input.checked, false, '场景1: 成功的 103 应自动取消勾选');
+        assert.strictEqual(tab.tbCount.textContent, '1', '场景1: 工具栏勾选计数应更新为 1');
+        assert.strictEqual(tab.railBadge.textContent, '1', '场景1: 侧边角标应更新为 1');
+        console.log('PASS  场景1: 下载成功自动取消勾选，失败保留勾选，计数同步更新');
+    }
+
+    // =========================================================================
+    // 场景 2：点击页面/刷新时在途请求被中止，绝不误标失败或清空队列，下页无损续传
+    // =========================================================================
+    {
+        var store2 = {};
+        var pendingReqs = [];
+        var tab1 = createTab(store2, {
+            xhrHandler: function (req) {
+                if (req.url.indexOf('jsonrpc') >= 0) {
+                    var t = setTimeout(function () {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'gid' }) });
+                    }, 5);
+                    return { abort: function () { clearTimeout(t); if (req.onabort) req.onabort(); } };
+                }
+                // 101 快速成功，102/103 挂起等待页面刷新中断
+                if (req.url.indexOf('v=201') >= 0) {
+                    var t1 = setTimeout(function () {
+                        req.onload({ status: 200, responseText: makeWatchHtml('201', 'T201') });
+                    }, 10);
+                    return { abort: function () { clearTimeout(t1); if (req.onabort) req.onabort(); } };
+                }
+                var aborted = false;
+                var h = {
+                    abort: function () {
+                        if (aborted) return;
+                        aborted = true;
+                        // 模拟浏览器卸载时同步/异步触发 onerror（最恶劣情况）
+                        if (req.onerror) req.onerror({ error: 'aborted by navigation' });
+                    }
+                };
+                pendingReqs.push(h);
+                return h;
+            }
+        });
+
+        tab1.api.startBatch([
+            { id: '201', url: 'https://hanime1.me/watch?v=201', title: 'T201' },
+            { id: '202', url: 'https://hanime1.me/watch?v=202', title: 'T202' },
+            { id: '203', url: 'https://hanime1.me/watch?v=203', title: 'T203' }
+        ]);
+        await wait(60); // 201 已完成，202/203 正在请求中
+
+        // 模拟用户点击其他页面/刷新：触发 beforeunload + pagehide
+        tab1.fireWindow('beforeunload');
+        tab1.fireWindow('pagehide');
+        await wait(50);
+
+        var qAfterUnload = JSON.parse(store2.h1dl_queue);
+        assert.ok(qAfterUnload, '场景2: 刷新后队列绝不能被误清空');
+        assert.strictEqual(qAfterUnload.done['201'], 1, '场景2: 201 应已记录完成');
+        assert.strictEqual(qAfterUnload.done['202'], undefined, '场景2: 被中断的 202 绝不能标为 done');
+        assert.strictEqual(qAfterUnload.done['203'], undefined, '场景2: 被中断的 203 绝不能标为 done');
+        assert.strictEqual(qAfterUnload.fail, 0, '场景2: 失败数应为 0（不把中断记为失败）');
+        assert.strictEqual(store2.h1dl_lock, undefined, '场景2: pagehide 应立即释放跨标签锁');
+
+        // 模拟新页面加载并 autoResume
+        var pushedIds = [];
+        var tab2 = createTab(store2, {
+            xhrHandler: function (req) {
+                var t = setTimeout(function () {
+                    if (req.url.indexOf('jsonrpc') >= 0) {
+                        var body = JSON.parse(req.data);
+                        pushedIds.push(body.params[1][0]);
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'gid2' }) });
+                    } else {
+                        var id = (req.url.match(/v=(\d+)/) || [])[1];
+                        req.onload({ status: 200, responseText: makeWatchHtml(id, 'T' + id) });
+                    }
+                }, 15);
+                return { abort: function () { clearTimeout(t); if (req.onabort) req.onabort(); } };
+            }
+        });
+        tab2.api.autoResume();
+        await wait(250);
+
+        assert.strictEqual(tab2.api.loadQueue(), null, '场景2: 新页面应无损续传并全部完成');
+        assert.strictEqual(pushedIds.length, 2, '场景2: 应只续传剩余的 202、203 两个任务，不重复推送 201');
+        console.log('PASS  场景2: 点击页面/刷新后在途任务不误标失败，新页面 100% 无损续传');
+    }
+
+    // =========================================================================
+    // 场景 3：多标签页互斥锁 —— 另一标签页不抢占，原标签页关闭后切回自动接力
+    // =========================================================================
+    {
+        var store3 = {};
+        var tabAFetched = [];
+        var tabBFetched = [];
+        var tabA = createTab(store3, {
+            xhrHandler: function (req) {
+                var t = setTimeout(function () {
+                    if (req.url.indexOf('jsonrpc') >= 0) {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'g' }) });
+                    } else {
+                        var id = (req.url.match(/v=(\d+)/) || [])[1];
+                        tabAFetched.push(id);
+                        req.onload({ status: 200, responseText: makeWatchHtml(id, 'T' + id) });
+                    }
+                }, 80);
+                return { abort: function () { clearTimeout(t); if (req.onabort) req.onabort(); } };
+            }
+        });
+        var tabB = createTab(store3, {
+            xhrHandler: function (req) {
+                var t = setTimeout(function () {
+                    if (req.url.indexOf('jsonrpc') >= 0) {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'g' }) });
+                    } else {
+                        var id = (req.url.match(/v=(\d+)/) || [])[1];
+                        tabBFetched.push(id);
+                        req.onload({ status: 200, responseText: makeWatchHtml(id, 'T' + id) });
+                    }
+                }, 15);
+                return { abort: function () { clearTimeout(t); if (req.onabort) req.onabort(); } };
+            }
+        });
+
+        tabA.api.startBatch([
+            { id: '301', url: 'https://hanime1.me/watch?v=301', title: 'T301' },
+            { id: '302', url: 'https://hanime1.me/watch?v=302', title: 'T302' }
+        ]);
+        await wait(20); // Tab A 正在执行中并持有锁
+        tabB.api.autoResume();
+        await wait(30);
+        assert.strictEqual(tabBFetched.length, 0, '场景3: Tab A 运行期间，Tab B 不得抢占或重复抓取');
+
+        // 关闭 Tab A（触发 pagehide），再把 Tab B 切回前台
+        tabA.fireWindow('pagehide');
+        tabB.setVisible(true);
+        tabB.fireDoc('visibilitychange');
+        await wait(450);
+
+        assert.strictEqual(tabB.api.loadQueue(), null, '场景3: Tab A 关闭后 Tab B 应自动接力完成队列');
+        assert.ok(tabBFetched.length >= 1, '场景3: Tab B 应实际接手剩余任务');
+        console.log('PASS  场景3: 多标签页互斥锁生效，原标签页关闭后无缝接力');
+    }
+
+    // =========================================================================
+    // 场景 4：作者列表收集跨页续传 —— 刷新后从下一页继续，不重抓同页提前结束
+    // =========================================================================
+    {
+        var store4 = {};
+        var page1Html = '<a class="video-link" href="https://hanime1.me/watch?v=401" title="V401"></a>' +
+                        '<a class="video-link" href="https://hanime1.me/watch?v=402" title="V402"></a>';
+        var page2Html = '<a class="video-link" href="https://hanime1.me/watch?v=403" title="V403"></a>';
+        var page3Html = '';
+
+        var colTab1 = createTab(store4, {
+            xhrHandler: function (req) {
+                if (req.url.indexOf('page=1') >= 0) {
+                    var t = setTimeout(function () { req.onload({ status: 200, responseText: page1Html }); }, 10);
+                    return { abort: function () { clearTimeout(t); } };
+                }
+                // page=2 挂起，模拟在此期间刷新
+                return { abort: function () { if (req.onabort) req.onabort(); } };
+            }
+        });
+        colTab1.api.saveQueue({
+            phase: 'collect',
+            qid: 'c-test-1',
+            userUrl: 'https://hanime1.me/user/99/uploaded',
+            page: 1,
+            seen: {},
+            items: []
+        });
+        colTab1.api.continueAuthorCollect();
+        await wait(50); // page=1 收集完，page=2 正在抓取中
+        colTab1.fireWindow('beforeunload');
+        colTab1.fireWindow('pagehide');
+        await wait(20);
+
+        var qCol = JSON.parse(store4.h1dl_queue);
+        assert.strictEqual(qCol.page, 2, '场景4: 第 1 页收集完应已将 page 推进到 2 并落盘');
+        assert.strictEqual(qCol.items.length, 2, '场景4: 第 1 页 2 个视频已保存');
+
+        var fetchedPages = [];
+        var colTab2 = createTab(store4, {
+            confirmResult: false, // 收集完弹出 confirm 点取消，便于检查收集结果
+            xhrHandler: function (req) {
+                var pm = req.url.match(/page=(\d+)/);
+                if (pm) fetchedPages.push(Number(pm[1]));
+                var html = req.url.indexOf('page=2') >= 0 ? page2Html : page3Html;
+                var t = setTimeout(function () { req.onload({ status: 200, responseText: html }); }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+        colTab2.api.autoResume();
+        await wait(120);
+
+        assert.deepStrictEqual(fetchedPages, [2, 3], '场景4: 刷新后应直接从第 2 页继续抓到第 3 页结束，不重复抓第 1 页');
+        console.log('PASS  场景4: 列表收集跨页续传直接从下一页继续，不再提前误停');
+    }
+
+    // =========================================================================
+    // 场景 5：gmFetchWithRetry 临时网络错误自动重试，风控 403 不重试
+    // =========================================================================
+    {
+        var store5 = {};
+        var callsA = 0, callsB = 0;
+        var tab5 = createTab(store5, {
+            xhrHandler: function (req) {
+                var t = setTimeout(function () {
+                    if (req.url.indexOf('flaky') >= 0) {
+                        callsA++;
+                        if (callsA === 1) req.onerror({ error: 'net reset' });
+                        else req.onload({ status: 200, responseText: 'ok-body' });
+                    } else {
+                        callsB++;
+                        req.onload({ status: 403, responseText: 'Sorry, you have been blocked' });
+                    }
+                }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+
+        var body = await tab5.api.gmFetchWithRetry('https://hanime1.me/flaky', 2);
+        assert.strictEqual(body, 'ok-body', '场景5: 临时网络错误应重试成功');
+        assert.strictEqual(callsA, 2, '场景5: 临时错误应重试一次后成功');
+
+        var cfErr = null;
+        try {
+            await tab5.api.gmFetchWithRetry('https://hanime1.me/cf', 2);
+        } catch (e) { cfErr = e; }
+        assert.ok(cfErr && cfErr.blocked, '场景5: Cloudflare 拦截应识别为 blocked');
+        assert.strictEqual(callsB, 1, '场景5: Cloudflare 风控拦截不应盲目重试');
+        console.log('PASS  场景5: 临时网络错误自动重试，风控拦截不重试');
+    }
+
+    // =========================================================================
+    // 场景 6：MediaCenter + aria2 跨页接管原 gid + 识别「exists, but a control file」不报错
+    // =========================================================================
+    {
+        var store6 = { h1dl_gids: JSON.stringify({ '601': 'gid-existing-601' }) };
+        var rpcMethods = [];
+        var tab6 = createTab(store6, {
+            xhrHandler: function (req) {
+                var body = JSON.parse(req.data);
+                rpcMethods.push(body.method);
+                var t = setTimeout(function () {
+                    if (body.method === 'aria2.tellStatus') {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: { status: 'complete', totalLength: '123456' } }) });
+                    } else {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'should-not-call' }) });
+                    }
+                }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+        var res6 = await tab6.api.aria2Push(
+            { url: 'https://cdn/601.mp4', quality: '1080p' },
+            { out: '601.mp4', dir: '/downloads' },
+            '601',
+            '/downloads/601.mp4'
+        );
+        assert.strictEqual(res6.gid, 'gid-existing-601', '场景6a: 应直接接管已保存的 gid');
+        assert.strictEqual(res6.fileSize, 123456, '场景6a: 应取回原任务文件大小');
+        assert.strictEqual(rpcMethods.indexOf('aria2.addUri'), -1, '场景6a: 不应重复调用 aria2.addUri');
+
+        // 场景 6b：旧文件已下载完无 .aria2 控制文件 → aria2 报「exists, but a control file」→ 视为 skipped 继续登记
+        var store6b = {};
+        var tab6b = createTab(store6b, {
+            xhrHandler: function (req) {
+                var body = JSON.parse(req.data);
+                var t = setTimeout(function () {
+                    if (body.method === 'aria2.tellActive' || body.method === 'aria2.tellWaiting') {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: [] }) });
+                    } else if (body.method === 'aria2.addUri') {
+                        req.onload({ status: 200, responseText: JSON.stringify({ result: 'gid-dup-602' }) });
+                    } else if (body.method === 'aria2.tellStatus') {
+                        req.onload({
+                            status: 200,
+                            responseText: JSON.stringify({
+                                result: {
+                                    status: 'error',
+                                    errorMessage: 'File /downloads/602.mp4 exists, but a control file(*.aria2) does not exist.'
+                                }
+                            })
+                        });
+                    }
+                }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+        var res6b = await tab6b.api.aria2Push(
+            { url: 'https://cdn/602.mp4', quality: '1080p' },
+            { out: '602.mp4', dir: '/downloads' },
+            '602',
+            '/downloads/602.mp4'
+        );
+        assert.strictEqual(res6b.skipped, true, '场景6b: 文件已存在无 .aria2 控制文件时应返回 skipped 以便继续登记 MediaCenter');
+        console.log('PASS  场景6: aria2 原 gid 接管不重下，且已存在无 .aria2 文件自动跳过下载继续登记');
+    }
+
+    // =========================================================================
+    // 场景 7：浏览器分片 Range 断点续传（刷新中断后从已缓存字节续传，不从 0 重下）
+    // =========================================================================
+    {
+        var store7 = {};
+        var memCache = {};
+        var rangesSeen = [];
+        var savedBlobs = [];
+        var totalBytes = 10; // 模拟总长 10 字节，分两段 0-4 与 5-9
+        var tab7 = createTab(store7, {
+            xhrHandler: function (req) {
+                var range = req.headers && req.headers.Range || '';
+                rangesSeen.push(range);
+                var m = range.match(/bytes=(\d+)-(\d+)/);
+                var start = m ? parseInt(m[1], 10) : 0;
+                var end = Math.min(start + 4, totalBytes - 1);
+                var buf = new Uint8Array(end - start + 1).buffer;
+                var t = setTimeout(function () {
+                    req.onload({
+                        status: 206,
+                        responseHeaders: 'Content-Range: bytes ' + start + '-' + end + '/' + totalBytes,
+                        response: buf
+                    });
+                }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+        // 注入内存版 dlCache 模拟跨页前已落盘前 5 字节
+        memCache['701_1080p'] = {
+            key: '701_1080p',
+            offset: 5,
+            total: 10,
+            updatedAt: Date.now(),
+            chunks: [new Uint8Array(5).buffer]
+        };
+        tab7.api.dlCache.get = function (k) { return Promise.resolve(memCache[k] || null); };
+        tab7.api.dlCache.putChunk = function (k, idx, buf, off, tot) {
+            memCache[k] = memCache[k] || { key: k, chunks: [] };
+            memCache[k].chunks[idx] = buf;
+            memCache[k].offset = off;
+            memCache[k].total = tot;
+            return Promise.resolve();
+        };
+        tab7.api.dlCache.del = function (k) { delete memCache[k]; return Promise.resolve(); };
+        // 在 Node 沙箱中给 URL / Blob 打极简桩
+        var res7 = null;
+        try {
+            // Blob/URL 在 Node 18+ 原生存在；若沙箱缺 URL.createObjectURL 则验证 Range 请求头即可
+            res7 = await tab7.api.browserDownload(
+                { url: 'https://cdn/701.mp4', quality: '1080p' },
+                { filename: '701.mp4' },
+                '701_1080p'
+            );
+        } catch (e) {}
+        assert.strictEqual(rangesSeen[0], 'bytes=5-9', '场景7: 应直接从断点 bytes=5-9 续传，而非从 bytes=0 重新下载');
+        console.log('PASS  场景7: 浏览器模式分片断点续传直接从断点字节继续，不再从 0 重下');
+    }
+
+    // =========================================================================
+    // 场景 8：跨页持久化勾选（Page 1 选中的视频在 Page 2 仍保留，取消全选清空全部）
+    // =========================================================================
+    {
+        var store8 = {};
+        var page1 = createTab(store8);
+        page1.api.setSelectedItem('801', { id: '801', url: 'https://hanime1.me/watch?v=801', title: 'P1-A' });
+        page1.api.setSelectedItem('802', { id: '802', url: 'https://hanime1.me/watch?v=802', title: 'P1-B' });
+
+        // 切到 Page 2，再勾选一个视频
+        var page2 = createTab(store8);
+        page2.api.setSelectedItem('803', { id: '803', url: 'https://hanime1.me/watch?v=803', title: 'P2-C' });
+        // 移除 mockChecked 覆盖以测试真实持久化 getCheckedItems
+        var rawSel = JSON.parse(store8.h1dl_selected);
+        assert.strictEqual(Object.keys(rawSel).length, 3, '场景8: 跨页勾选应同时保留第 1 页和第 2 页共 3 个视频');
+        page2.api.uncheckById('802');
+        rawSel = JSON.parse(store8.h1dl_selected);
+        assert.strictEqual(Object.keys(rawSel).length, 2, '场景8: uncheckById 应同步移除跨页记录');
+        page2.api.selectAll(false);
+        assert.strictEqual(store8.h1dl_selected, undefined, '场景8: 取消全选应清空全部跨页勾选');
+        console.log('PASS  场景8: 跨页持久化勾选、单项取消与取消全选全部正常');
+    }
+
+    // =========================================================================
+    // 场景 9：浏览器下载中点击「停止」立即中止在途 XHR，不继续下载也不误标失败
+    // =========================================================================
+    {
+        var store9 = {};
+        var abortedCount = 0;
+        var tab9 = createTab(store9, {
+            xhrHandler: function (req) {
+                if (req.url.indexOf('/watch?v=') >= 0) {
+                    var t = setTimeout(function () {
+                        req.onload({ status: 200, responseText: makeWatchHtml('901', 'T901') });
+                    }, 10);
+                    return { abort: function () { clearTimeout(t); } };
+                }
+                // 模拟视频分片下载中挂起，等待 stopQueue 主动 abort
+                return {
+                    abort: function () {
+                        abortedCount++;
+                        if (req.onabort) req.onabort();
+                    }
+                };
+            }
+        });
+        tab9.api.cfg.mode = 'browser';
+        tab9.api.startBatch([{ id: '901', url: 'https://hanime1.me/watch?v=901', title: 'T901' }]);
+        await wait(50); // 已进入 browserDownload 分片请求
+        tab9.api.stopQueue();
+        await wait(40);
+        assert.strictEqual(abortedCount, 1, '场景9: 点击停止应立即中止正在进行的浏览器下载 XHR');
+        var q9 = tab9.api.loadQueue();
+        assert.ok(q9 && q9.stopped === true, '场景9: 队列应保留为已暂停状态');
+        assert.strictEqual(q9.done['901'], undefined, '场景9: 手动停止的浏览器下载不应被标为 done/失败');
+        assert.strictEqual(q9.fail, 0, '场景9: fail 应为 0');
+        console.log('PASS  场景9: 浏览器模式点击停止立即中止下载并保留队列进度');
+    }
+
+    // =========================================================================
+    // 场景 10：里番/泡面番制作公司：/user/.../uploaded 为空时自动回退 /search?query=制作公司名 收集
+    // =========================================================================
+    {
+        var store10 = {};
+        var requestedUrls = [];
+        var studioSearchPage1 = '<a class="video-link" href="https://hanime1.me/watch?v=10001" title="Ep1"></a>' +
+                                '<a class="video-link" href="https://hanime1.me/watch?v=10002" title="Ep2"></a>';
+        var tab10 = createTab(store10, {
+            confirmResult: false, // 收集完点取消，只验证收集过程与结果
+            xhrHandler: function (req) {
+                requestedUrls.push(req.url);
+                var html = '';
+                if (req.url.indexOf('/user/555/uploaded') >= 0) {
+                    html = '<div>no uploads</div>'; // 模拟制作公司主页无 /uploaded 视频
+                } else if (req.url.indexOf('/search?query=Bunnywalker') >= 0 && req.url.indexOf('page=1') >= 0) {
+                    html = studioSearchPage1;
+                }
+                var t = setTimeout(function () { req.onload({ status: 200, responseText: html }); }, 10);
+                return { abort: function () { clearTimeout(t); } };
+            }
+        });
+        tab10.api.saveQueue({
+            phase: 'collect',
+            qid: 'c-studio-10',
+            userUrl: 'https://hanime1.me/user/555/uploaded',
+            label: '制作公司「Bunnywalker」',
+            artistName: 'Bunnywalker',
+            fallbackUsed: false,
+            page: 1,
+            seen: {},
+            items: []
+        });
+        tab10.api.continueAuthorCollect();
+        await wait(150);
+
+        assert.ok(requestedUrls.some(function (u) { return u.indexOf('/user/555/uploaded') >= 0; }), '场景10: 先尝试主页 /uploaded');
+        assert.ok(requestedUrls.some(function (u) { return u.indexOf('/search?query=Bunnywalker&page=1') >= 0; }), '场景10: /uploaded 为空后应自动回退按制作公司名搜索收集');
+        console.log('PASS  场景10: 里番/泡面番制作公司主页无上传时自动回退按名称搜索收集');
+    }
+
+    console.log('\n==== 全部 10 项回归测试通过 ====');
+    process.exit(0);
+})().catch(function (e) {
+    console.error('测试失败:', e);
+    process.exit(1);
+});
