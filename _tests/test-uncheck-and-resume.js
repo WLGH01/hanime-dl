@@ -47,6 +47,7 @@ function createTab(sharedStore, opts) {
         var nodeListeners = {};
         var children = [];
         var node = {
+            click: function () {},
             tagName: (tag || 'div').toUpperCase(),
             style: {},
             children: children,
@@ -87,7 +88,7 @@ function createTab(sharedStore, opts) {
             },
             querySelector: function (sel) {
                 if (sel === '.h1dl-log-body') return node._logBody || (node._logBody = makeNode('div'));
-                if (sel === '.h1dl-log-toggle' || sel === '.h1dl-log-stop' || sel === '.h1dl-log-clearq' ||
+                if (sel === '.h1dl-log-toggle' || sel === '.h1dl-log-resume' || sel === '.h1dl-log-stop' || sel === '.h1dl-log-clearq' ||
                     sel === '.h1dl-log-zip' || sel === '.h1dl-log-clear' || sel === '.h1dl-rail-handle' ||
                     sel === '#h1dl-tb-all' || sel === '#h1dl-tb-none' || sel === '#h1dl-tb-dl' || sel === '#h1dl-tb-cfg') {
                     return makeNode('button');
@@ -169,6 +170,15 @@ function createTab(sharedStore, opts) {
 
     var sandbox = {
         window: windowObj,
+        Blob, btoa, atob, TextEncoder, TextDecoder,
+        URL: class extends URL {
+            static createObjectURL(blob) {
+                if (opts.failExport && opts.failExport()) throw new Error('模拟 ZIP 导出失败');
+                if (opts.blobs) opts.blobs.push(blob);
+                return 'blob:test';
+            }
+            static revokeObjectURL() {}
+        },
         document: document,
         location: { protocol: 'https:', host: 'hanime1.me', pathname: '/search', href: 'https://hanime1.me/search' },
         navigator: { userAgent: 'TestUA/1.0' },
@@ -227,12 +237,15 @@ function createTab(sharedStore, opts) {
         GM_getValue: function (k, d) { return k in sharedStore ? sharedStore[k] : d; },
         GM_setValue: function (k, v) { sharedStore[k] = v; },
         GM_deleteValue: function (k) { delete sharedStore[k]; },
+        GM_addValueChangeListener: opts.listen,
+        GM_download: opts.native,
+        GM_info: { downloadMode: opts.downloadMode || (opts.native ? 'browser' : 'disabled') },
         GM_registerMenuCommand: function () {},
         GM_xmlhttpRequest: function (req) { return xhrHandler(req); }
     };
 
     // 导出内部函数便于测试驱动
-    var hook = '\n;window.__h1 = { startBatch: startBatch, autoResume: autoResume, stopQueue: stopQueue, loadQueue: loadQueue, saveQueue: saveQueue, ' +
+    var hook = '\n;window.__h1 = { startBatch: startBatch, enqueueWatch: enqueueWatch, getLog: function(){ return logBody.children.map(function(el){return el.textContent;}); }, autoResume: autoResume, stopQueue: stopQueue, resumeQueue: resumeQueue, exportCurrentMeta: exportCurrentMeta, loadQueue: loadQueue, saveQueue: saveQueue, ' +
         'readQueueLock: readQueueLock, updateToolbarCount: updateToolbarCount, gmFetchWithRetry: gmFetchWithRetry, ' +
         'downloadCurrentAuthor: downloadCurrentAuthor, continueAuthorCollect: continueAuthorCollect, ' +
         'detectWatchContext: detectWatchContext, downloadWatchSeries: downloadWatchSeries, ' +
@@ -656,16 +669,10 @@ function makeWatchHtml(id, title) {
             return Promise.resolve();
         };
         tab7.api.dlCache.del = function (k) { delete memCache[k]; return Promise.resolve(); };
-        // 在 Node 沙箱中给 URL / Blob 打极简桩
-        var res7 = null;
-        try {
-            // Blob/URL 在 Node 18+ 原生存在；若沙箱缺 URL.createObjectURL 则验证 Range 请求头即可
-            res7 = await tab7.api.browserDownload(
-                { url: 'https://cdn/701.mp4', quality: '1080p' },
-                { filename: '701.mp4' },
-                '701_1080p'
-            );
-        } catch (e) {}
+        const res7 = await tab7.api.browserDownload(
+            { url: 'https://cdn/701.mp4', quality: '1080p' }, { filename: '701.mp4' }, '701_1080p'
+        );
+        assert(res7.ok && res7.resumed && res7.size === 10);
         assert.strictEqual(rangesSeen[0], 'bytes=5-9', '场景7: 应直接从断点 bytes=5-9 续传，而非从 bytes=0 重新下载');
         console.log('PASS  场景7: 浏览器模式分片断点续传直接从断点字节继续，不再从 0 重下');
     }
@@ -770,7 +777,442 @@ function makeWatchHtml(id, title) {
         console.log('PASS  场景10: 里番/泡面番制作公司主页无上传时自动回退按名称搜索收集');
     }
 
-    console.log('\n==== 全部 10 项回归测试通过 ====');
+    // 停止翻页后保留已抓取条目，新页面只从下一页继续。
+    for (const phase of ['collect', 'collectList']) {
+        const shared = {}, times = [];
+        let pending;
+        const first = createTab(shared, { xhrHandler(req) {
+            times.push(Date.now());
+            if (times.length === 1) setTimeout(() => req.onload({status:200, responseText:page1Html}), 5);
+            else pending = req;
+            return {abort() {}};
+        }}).api;
+        first.cfg.throttle = true;
+        first.cfg.throttleSec = 0.12;
+        first.saveQueue({phase, qid:'pause', userUrl:'https://hanime1.me/user/99/uploaded',
+            base:'https://hanime1.me/playlist?list=1', page:1, seen:{}, items:[]});
+        first.autoResume();
+        await wait(200);
+        assert.strictEqual(times.length, 2);
+        assert(times[1] - times[0] >= 115, '翻页间隔过短');
+        first.stopQueue();
+        pending.onload({status:200, responseText:page2Html});
+        await wait(20);
+        const q = first.loadQueue();
+        assert(q && q.stopped && q.page === 2 && q.items.length === 2);
+        assert(!first.readQueueLock());
+        const urls = [];
+        const second = createTab(shared, {confirmResult:false, xhrHandler(req) {
+            urls.push(req.url);
+            setTimeout(() => req.onload({status:200, responseText:''}), 5);
+            return {abort() {}};
+        }}).api;
+        second.autoResume();
+        assert.strictEqual(urls.length, 0);
+        second.resumeQueue();
+        await wait(30);
+        assert.strictEqual(urls.length, 1);
+        assert(urls[0].endsWith('page=2'));
+        console.log('PASS  翻页限速、暂停、跨页继续', phase);
+    }
+
+    for (const range of ['0-4/10', '5-8/10', '5-9/11', '5-9/*', '']) {
+        const blobs = [];
+        const api = createTab({}, {blobs, xhrHandler(req) {
+            assert.strictEqual(req.headers.Range, 'bytes=5-9');
+            setTimeout(() => req.onload({status:206, responseHeaders:'Content-Range: bytes ' + range,
+                response:new Uint8Array(5).buffer}), 1);
+            return {abort() {}};
+        }}).api;
+        api.dlCache.get = async () => ({offset:5, total:10, chunks:[new Uint8Array(5).buffer]});
+        let deleted = false;
+        api.dlCache.del = async () => { deleted = true; };
+        const result = await api.browserDownload({url:'https://cdn/test.mp4'}, {filename:'test.mp4'}, 'bad');
+        assert.strictEqual(result.ok, false);
+        assert.strictEqual(deleted, range === '5-9/11');
+        assert.strictEqual(blobs.length, 0);
+    }
+    console.log('PASS  错位、长度错误、总大小变化和无效区间均未保存');
+
+    // 两个独立 VM 仅共享油猴存储，检查最终 ZIP 的本地文件头和文件内容。
+    {
+        const shared = {}, blobs = [];
+        let failExport = false, requests = 0;
+        function metaTab() {
+            const t = createTab(shared, {blobs, failExport: () => failExport, xhrHandler(req) {
+                requests++;
+                const id = (req.url.match(/v=(\d+)/) || [])[1];
+                setTimeout(() => req.onload({status:200,
+                    responseText:id ? makeWatchHtml(id, 'Title'+id) +
+                        '<meta property="og:image" content="https://cdn/banner'+id+'.jpg">' : '{"result":"gid"}',
+                    response:Uint8Array.of(0, req.url.includes('banner') ? 42 : 24, 255).buffer
+                }), 2);
+                return {abort() {}};
+            }});
+            Object.assign(t.api.cfg, {exportMeta:true, throttle:true, throttleSec:0.4, renameTpl:'{id}'});
+            return t;
+        }
+        const first = metaTab();
+        first.api.startBatch(['901','902'].map(id => ({id, title:'Title'+id,
+            url:'https://hanime1.me/watch?v='+id, cover:'https://cdn/'+id+'.jpg'})));
+        await wait(150);
+        assert.strictEqual(first.api.loadQueue().ok, 1, first.logs.join('\n'));
+        assert.strictEqual(blobs.length, 0);
+        first.fireWindow('beforeunload');
+        first.fireWindow('pagehide');
+        const second = metaTab();
+        second.api.exportCurrentMeta();
+        assert.strictEqual(blobs.length, 1);
+        const partial = Buffer.from(await blobs.pop().arrayBuffer());
+        assert.strictEqual(partial.readUInt16LE(partial.length - 12), 3);
+        failExport = true;
+        second.api.autoResume();
+        await wait(160);
+        assert.strictEqual(blobs.length, 0);
+        assert(second.api.loadQueue().stopped && second.api.loadQueue().ok === 2);
+        const beforeRetry = requests;
+        failExport = false;
+        second.api.resumeQueue();
+        await wait(30);
+        assert.strictEqual(requests, beforeRetry, '重试导出不应重新下载');
+        assert.strictEqual(blobs.length, 1, second.logs.join('\n'));
+        const zip = Buffer.from(await blobs[0].arrayBuffer());
+        const files = new Map();
+        let pos = 0;
+        while (zip.readUInt32LE(pos) === 0x04034b50) {
+            const size = zip.readUInt32LE(pos+18);
+            const nameEnd = pos + 30 + zip.readUInt16LE(pos+26);
+            const start = nameEnd + zip.readUInt16LE(pos+28);
+            files.set(zip.toString('utf8', pos+30, nameEnd), zip.subarray(start, start+size));
+            pos = start + size;
+        }
+        assert.strictEqual(files.size, 6, Array.from(files.keys()).join(','));
+        for (const id of ['901','902']) {
+            assert(files.get(id+'.nfo').toString().includes('Title'+id));
+            assert.deepStrictEqual([...files.get(id+'-poster.jpg')], [0,24,255]);
+            assert.deepStrictEqual([...files.get(id+'-banner.jpg')], [0,42,255]);
+        }
+        assert.strictEqual(second.api.loadQueue(), null);
+        assert(!Object.keys(shared).some(k => k.startsWith('h1dl_meta_')));
+        console.log('PASS  跨页 ZIP 包含两项 NFO、封面及横幅，导出后清理缓存');
+    }
+    // 播放页直下 → 切换视频 → 新文档自动续传。两个 VM 只共享 GM 和模拟 IndexedDB。
+    const watch = {id:'981', url:'https://hanime1.me/watch?v=981', title:'Single',
+        sources:{'720p':'https://cdn/981-720p.mp4?old=1', '1080p':'https://cdn/981-1080p.mp4'}};
+    const freshHtml = makeWatchHtml('981', 'Single') + '<source src="https://cdn/981-720p.mp4?new=1">';
+    function browserTab(shared, opts) {
+        const tab = createTab(shared, opts);
+        tab.api.cfg.mode = 'browser';
+        return tab;
+    }
+    {
+        const shared = {}, cache = {}, blobs = [], ranges = [];
+        const first = browserTab(shared, {xhrHandler(req) {
+            assert(req.url.includes('720p'));
+            ranges.push(req.headers.Range);
+            if (ranges.length === 1) setTimeout(() => req.onload({status:206,
+                responseHeaders:'Content-Range: bytes 0-2/6',response:Uint8Array.of(1,2,3).buffer}), 1);
+            return {abort() { req.onabort(); }};
+        }});
+        first.api.dlCache.get = async k => cache[k];
+        first.api.dlCache.putChunk = async (k,i,b,offset,total) => { cache[k] = {chunks:[b],offset,total}; };
+        first.api.enqueueWatch(watch, '720p');
+        assert.strictEqual(first.api.loadQueue().items[0].quality, '720p');
+        assert(!shared.h1dl_queue.includes('old=1'));
+        await wait(45);
+        assert.strictEqual(cache['981_720p'].offset, 3);
+        first.fireWindow('beforeunload');
+        first.fireWindow('pagehide');
+        await wait(10);
+        const second = browserTab(shared, {blobs, native() { throw Error('已有断点不可重下'); }, xhrHandler(req) {
+            if (req.url.includes('/watch?')) setTimeout(() => req.onload({status:200,responseText:freshHtml}), 1);
+            else {
+                assert(req.url.includes('720p.mp4?new=1'));
+                ranges.push(req.headers.Range);
+                setTimeout(() => req.onload({status:206, responseHeaders:'Content-Range: bytes 3-5/6',
+                    response:Uint8Array.of(4,5,6).buffer}), 1);
+            }
+            return {abort() {}};
+        }});
+        assert(second.api.getLog().some(line => line.includes('任务开始')));
+        second.api.dlCache.get = async k => cache[k];
+        second.api.dlCache.del = async k => { delete cache[k]; };
+        second.api.autoResume();
+        await wait(80);
+        assert.strictEqual(second.api.loadQueue(), null, second.logs.join('\n'));
+        assert.deepStrictEqual(ranges, ['bytes=0-8388607','bytes=3-5','bytes=3-5']);
+        assert.strictEqual(blobs.length, 1);
+        assert.deepStrictEqual([...new Uint8Array(await blobs[0].arrayBuffer())], [1,2,3,4,5,6]);
+        console.log('PASS  播放页跨页自动接力，保留画质、日志和分片，更新直链并校验最终字节');
+    }
+    {
+        const shared = {}, calls = [];
+        const first = browserTab(shared, {native(req) { calls.push(req); }});
+        first.api.enqueueWatch(watch, '720p');
+        await wait(25);
+        assert.strictEqual(calls.length, 1);
+        assert(calls[0].name.includes('720p'));
+        calls[0].onprogress({loaded:1});
+        first.fireWindow('pagehide');
+        const second = browserTab(shared, {native(req) { calls.push(req); }});
+        second.api.autoResume();
+        await wait(25);
+        assert.strictEqual(calls.length, 1);
+        assert.strictEqual(second.api.loadQueue(), null);
+        console.log('PASS  浏览器已接管，切页后不重复提交');
+    }
+    {
+        const shared = {}, calls = [];
+        const first = browserTab(shared, {native(req) { calls.push(req); }});
+        first.api.enqueueWatch(watch, '720p');
+        await wait(25);
+        first.fireWindow('pagehide');
+        const second = browserTab(shared, {native(req) { calls.push(req); }});
+        second.api.autoResume();
+        await wait(25);
+        assert.strictEqual(calls.length, 1);
+        assert.strictEqual(second.api.loadQueue().native.confirmed, false);
+        assert(second.api.getLog().some(line => line.includes('尚未收到浏览器确认')));
+        console.log('PASS  切页前浏览器未确认，保留任务且不重复提交');
+    }
+    {
+        const shared = {}, blobs = [];
+        const tab = browserTab(shared, {blobs, native(req) { req.onerror({error:'not_permitted'}); },
+            xhrHandler(req) {
+                setTimeout(() => req.onload({status:200,response:Uint8Array.of(8,9).buffer}), 1);
+                return {abort() {}};
+            }});
+        tab.api.enqueueWatch(watch, '720p');
+        await wait(45);
+        assert.strictEqual(blobs.length, 1);
+        assert.strictEqual(tab.api.loadQueue(), null);
+        console.log('PASS  油猴无下载权限时回退分片模式');
+    }
+    {
+        const shared = {}, calls = [];
+        const t = browserTab(shared,{native(req) { calls.push(req); }});
+        t.api.enqueueWatch(watch, '720p');
+        await wait(20);
+        calls[0].onerror({error:'not_succeeded'});
+        await wait(20);
+        assert(t.api.loadQueue().stopped);
+        const next = browserTab(shared,{native(req) { calls.push(req); req.onload(); },
+            xhrHandler(req) {
+                setTimeout(() => req.onload({status:200,responseText:freshHtml}), 2);
+                return {abort() {}};
+            }});
+        next.api.autoResume();
+        assert.strictEqual(calls.length, 1);
+        next.api.resumeQueue();
+        await wait(50);
+        assert.strictEqual(calls.length, 2);
+        assert.strictEqual(next.api.loadQueue(), null);
+        console.log('PASS  单条失败保留任务，继续按钮可重试');
+    }
+    // 仅浏览器模式不能读取脚本断点，接口不可用时必须保留队列。
+    for (const scenario of ['browser', 'native', 'disabled', 'not_permitted', 'not_whitelisted']) {
+        const shared = {}, calls = [], xhr = [];
+        let cacheReads = 0, nativeRequest;
+        const tab = browserTab(shared, {
+            downloadMode: ['disabled', 'native'].includes(scenario) ? scenario : 'browser',
+            native(req) {
+                calls.push(req.url);
+                if (scenario === 'browser') { nativeRequest = req; req.onprogress({loaded:4}); }
+                else req.onerror({error:scenario});
+            },
+            xhrHandler(req) { xhr.push(req.url); return {abort() {}}; }
+        });
+        tab.api.cfg.browserOnly = true;
+        tab.api.dlCache.get = async () => {
+            cacheReads++;
+            return {offset:3,total:6,chunks:[new Uint8Array(3).buffer]};
+        };
+        tab.api.enqueueWatch(watch, '720p');
+        await wait(25);
+        assert.strictEqual(cacheReads, 0);
+        assert.strictEqual(xhr.length, 0);
+        assert.strictEqual(calls.length, ['native','disabled'].includes(scenario) ? 0 : 1);
+        if (scenario === 'browser') {
+            assert.strictEqual(calls[0], watch.sources['720p']);
+            assert.strictEqual(tab.api.loadQueue().ok, 0);
+            nativeRequest.onload();
+            await wait(20);
+            assert.strictEqual(tab.api.loadQueue(), null);
+        } else {
+            const pending = tab.api.loadQueue();
+            assert(pending.stopped && !pending.done['981'] && !pending.native);
+            assert(tab.api.getLog().some(msg => /Browser API|下载权限|白名单/.test(msg)));
+        }
+    }
+    console.log('PASS  仅浏览器模式忽略旧断点，权限、白名单或油猴模式不符时保留任务，零分片请求');
+    for (const [error, expected] of [
+        [{error:'unknown', details:'Unsafe request header name: Referer'}, 'Unsafe request header name'],
+        [{error:'unknown', details:{current:{error:'SERVER_FORBIDDEN'},status:403}}, 'SERVER_FORBIDDEN'],
+        [{error:'unknown', details:{message:'NETWORK_FAILED https://cdn/test?secure=secret123'}}, 'NETWORK_FAILED'],
+        [{error:'unknown'}, '未提供具体原因']
+    ]) {
+        const requests = [];
+        const tab = browserTab({}, {native(req) { requests.push(req); req.onerror(error); }});
+        tab.api.cfg.browserOnly = true;
+        tab.api.enqueueWatch(watch, '720p');
+        await wait(25);
+        assert.strictEqual(requests.length, 1);
+        assert.strictEqual(requests[0].headers, undefined);
+        const logs = tab.api.getLog().join('\n');
+        assert(logs.includes(expected), logs);
+        assert(!logs.includes('secret123'));
+        assert(tab.api.loadQueue().stopped);
+    }
+    console.log('PASS  浏览器下载不传受限请求头，保留油猴错误详情并隐藏签名地址');
+    // 下载完成后，只有元数据还没收齐。切页不得再保存一次视频。
+    {
+        const shared = {}, blobs = [];
+        const opts = {blobs, xhrHandler(req) {
+            if (req.url.includes('/banner')) return {abort() {}};
+            setTimeout(() => req.onload({status:200, responseText:freshHtml,
+                response:Uint8Array.of(1,2,3).buffer}), 1);
+            return {abort() {}};
+        }};
+        const first = browserTab(shared, opts);
+        first.api.cfg.exportMeta = true;
+        first.api.enqueueWatch({...watch, banner:'https://cdn/banner.jpg'}, '720p');
+        await wait(40);
+        assert.strictEqual(blobs.length, 1);
+        first.fireWindow('pagehide');
+        const second = browserTab(shared, opts);
+        second.api.cfg.exportMeta = true;
+        second.api.autoResume();
+        await wait(80);
+        assert.deepStrictEqual(blobs.map(b=>b.type), ['video/mp4','application/zip']);
+        assert.strictEqual(second.api.loadQueue(), null);
+        console.log('PASS  视频保存后切页只补元数据');
+    }
+    {
+        const blobs = [];
+        const tests = [
+            [200,'',new ArrayBuffer(0)],
+            [200,'Content-Type: text/html',Uint8Array.of(42).buffer],
+            [200,'',new TextEncoder().encode('  <!DOCTYPE html><html>').buffer],
+            [206,'Content-Range: bytes 0-5/6',new TextEncoder().encode('<html>').buffer],
+            [200,'Content-Type: application/json',new TextEncoder().encode('{}').buffer]
+        ];
+        for (const [status,responseHeaders,response] of tests) {
+            const t = browserTab({}, {blobs,xhrHandler(req) {
+                setTimeout(()=>req.onload({status,responseHeaders,response}),1);
+                return {abort() {}};
+            }});
+            const result = await t.api.browserDownload({url:'https://cdn/test.mp4'},{filename:'t.mp4'},'k');
+            assert.strictEqual(result.ok,false);
+        }
+        assert.strictEqual(blobs.length,0);
+        console.log('PASS  空响应和伪装成视频的错误页不会落盘');
+    }
+    {
+        const keys = [], blobs = [];
+        const t = browserTab({}, {blobs,xhrHandler(req) {
+            assert.strictEqual(req.headers.Range,'bytes=0-8388607');
+            setTimeout(()=>req.onload({status:200,response:Uint8Array.of(8,9).buffer}),1);
+            return {abort() {}};
+        }});
+        t.api.dlCache.get = async key => {
+            keys.push(key);
+            return key === '981_720p' ? null : {offset:3,total:6,chunks:[Uint8Array.of(1,2,3).buffer]};
+        };
+        t.api.enqueueWatch(watch,'720p');
+        await wait(40);
+        assert.deepStrictEqual(keys,['981_720p']);
+        assert.strictEqual(blobs.length,1);
+        console.log('PASS  不读同名视频的旧缓存');
+    }
+    {
+        const shared = {}, calls = [];
+        const first = browserTab(shared, {native(req) { calls.push(req); }});
+        first.api.enqueueWatch(watch,'720p');
+        await wait(30);
+        const qid = first.api.loadQueue().qid;
+        const item = {id:'982',url:'https://hanime1.me/watch?v=982',title:'New'};
+        first.api.startBatch([item,item]);
+        const q = first.api.loadQueue();
+        assert.strictEqual(q.qid,qid);
+        assert.deepStrictEqual(Array.from(q.items, it=>it.id),['981','982']);
+        const other = browserTab(shared,{});
+        other.api.stopQueue();
+        calls[0].onload();
+        await wait(50);
+        const paused = first.api.loadQueue();
+        assert(paused && paused.stopped && !paused.done['982'] && !paused.doing['982']);
+        assert(!first.api.readQueueLock());
+        assert.strictEqual(calls.length,1);
+        console.log('PASS  追加批次保留旧队列、去重，跨标签暂停后不提交下一项');
+    }
+    {
+        const shared = {}, calls = [];
+        const t = browserTab(shared,{native(req){calls.push(req);}});
+        t.api.enqueueWatch(watch,'720p');
+        await wait(20);
+        calls[0].onprogress({loaded:1});
+        await wait(20);
+        assert.strictEqual(t.api.loadQueue().ok,0);
+        calls[0].onerror({error:'NETWORK_FAILED'});
+        await wait(2150);
+        assert.strictEqual(calls.length,2);
+        calls[1].onerror({error:'NETWORK_DISCONNECTED'});
+        await wait(25);
+        const q = t.api.loadQueue();
+        assert(q.stopped && !q.done['981'] && !q.native);
+        const next = browserTab(shared,{native(req){calls.push(req);req.onload();},xhrHandler(req){
+            setTimeout(()=>req.onload({status:200,responseText:freshHtml}),1);return {abort(){}};
+        }});
+        next.api.resumeQueue();
+        await wait(45);
+        assert.strictEqual(calls.length,3);
+        assert.strictEqual(next.api.loadQueue(),null);
+        console.log('PASS  原生下载有进度后失败仍可重试');
+    }
+    {
+        const blobs = [];
+        const t = browserTab({}, {blobs,native(req){req.onload();}});
+        t.api.cfg.exportMeta = true;
+        t.api.enqueueWatch({...watch,title:'示例😀'},'720p');
+        await wait(50);
+        assert.strictEqual(t.api.loadQueue(),null);
+        assert.strictEqual(blobs.length,1);
+        const zip = Buffer.from(await blobs[0].arrayBuffer());
+        assert(zip.includes(Buffer.from('示例😀 [720p].nfo')));
+        assert(zip.includes(Buffer.from('<title>示例😀</title>')));
+        console.log('PASS  ZIP 文件名和 NFO 内容支持 Emoji');
+    }
+    {
+        const shared = {};
+        let listener, aborted = 0;
+        const a = browserTab(shared, {
+            listen(key, fn) { if (key === 'h1dl_queue') listener = fn; },
+            xhrHandler(req) { return {abort() { aborted++; req.onabort(); }}; }
+        });
+        const b = browserTab(shared,{});
+        a.api.enqueueWatch(watch,'720p');
+        await wait(25);
+        const previous = shared.h1dl_queue;
+        b.api.stopQueue();
+        listener('h1dl_queue',previous,shared.h1dl_queue,true);
+        await wait(25);
+        assert.strictEqual(aborted,1);
+        assert(a.api.loadQueue().stopped && !a.api.readQueueLock());
+        const before = shared.h1dl_queue;
+        b.api.downloadWatchSeries({type:'playlist',base:'https://hanime1.me/playlist?list=5'});
+        assert.strictEqual(shared.h1dl_queue,before);
+        console.log('PASS  跨标签停止中止当前分片，新收集不会替换暂停的队列');
+    }
+    {
+        const calls = [];
+        const t = browserTab({}, {native(req) { calls.push(req); req.onerror({error:'USER_CANCELED'}); }});
+        t.api.enqueueWatch(watch,'720p');
+        await wait(30);
+        assert.strictEqual(calls.length,1);
+        assert(t.api.loadQueue().stopped);
+        console.log('PASS  用户取消时不自动重试');
+    }
+    console.log('\n==== 全部回归测试通过 ====');
     process.exit(0);
 })().catch(function (e) {
     console.error('测试失败:', e);

@@ -3,7 +3,7 @@
 // @name:en      hanime1.me Batch Downloader
 // @name:zh-CN   hanime1.me 批量下载工具
 // @namespace    hanime1-batch-dl
-// @version      1.5.0
+// @version      1.5.4
 // @description  视频批量下载：本页批量勾选/全选、当前作者全部下载、系列(playlist)全部下载、下载当前视频；支持 aria2 RPC（http/socks 代理）、重命名规则按 / 自动建子目录、推送限速、右侧贴边工具栏；任务队列跨页续传；批量完成后自动打包导出 Emby 元数据 zip（NFO+封面+横幅，按重命名目录结构）；实验性：推送到 MediaCenter API（直链+元数据）
 // @description:en  Batch download videos from hanime1.me: batch check/select-all, download current author's full uploads, download entire series, download current video; aria2 RPC (http/socks proxy), rename rules with sub-directories, push throttling, cross-page resume, Emby NFO metadata zip export; experimental: push download links + metadata to MediaCenter API
 // @author       WorkBuddy
@@ -11,9 +11,11 @@
 // @match        https://hanime1.me/*
 // @match        https://hanime1.com/*
 // @grant        GM_xmlhttpRequest
+// @grant        GM_download
 // @grant        GM_setValue
 // @grant        GM_getValue
 // @grant        GM_deleteValue
+// @grant        GM_addValueChangeListener
 // @grant        GM_registerMenuCommand
 // @connect      hanime1.me
 // @connect      hanime1.com
@@ -37,6 +39,8 @@
     var INFO_CONCURRENCY = 5;       // 批量抓取视频信息并发数
 
     var DEFAULT_CONFIG = {
+        preferNative: true,
+        browserOnly: false,
         mode: 'aria2',                                  // aria2 | browser
         aria2Rpc: 'http://127.0.0.1:6800/jsonrpc',
         aria2Secret: '',
@@ -101,7 +105,7 @@
             .replace(/[\x00-\x1f]/g, '')
             .replace(/\s+/g, ' ')
             .replace(/^[.\s]+|[.\s]+$/g, '')
-            .slice(0, 150);
+            .slice(0, 150).replace(/[\uD800-\uDBFF]$/, '');
     }
 
     // 拼接目录：按 base 的写法选择分隔符（Windows 反斜杠 / Linux 斜杠），
@@ -719,7 +723,8 @@
     }
 
     // 按用户偏好选择清晰度
-    function pickSource(info) {
+    function pickSource(info, requested) {
+        if (requested) return info.sources[requested] ? { quality: requested, url: info.sources[requested] } : null;
         var keys = Object.keys(info.sources);
         if (!keys.length) return null;
         if (cfg.quality !== 'auto' && info.sources[cfg.quality]) {
@@ -830,6 +835,10 @@
         return out;
     }
 
+    function nextCollectionPage(step) {
+        return cfg.throttle ? delay(cfg.throttleSec * 1000).then(step) : step();
+    }
+
     // 抓取作者或制作公司全部视频（自动翻页，支持 /user/{id}/uploaded 与 /search?...）。
     // 收集进度实时持久化到队列存储，页面切换/回退后可从中断的页码继续。
     function fetchAuthorVideos() {
@@ -841,11 +850,11 @@
         toast('正在获取' + label + '视频列表…');
         function step() {
             var cur = loadQueue();
-            if (unloading || queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
+            if (unloading || queueStopFlag || !cur || cur.stopped || cur.qid !== qid || !isQueueLockOwner()) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.userUrl + (q.userUrl.indexOf('?') > -1 ? '&' : '?') + 'page=' + q.page;
             return gmFetchWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
-                if (unloading || queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
+                if (unloading || queueStopFlag || !cur2 || cur2.stopped || cur2.qid !== qid || !isQueueLockOwner()) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
                 var videos = collectPageVideos(doc);
                 // 兜底：若 /user/{id}/uploaded 第 1 页无任何视频且这是制作公司/有名称，自动改走 /search?query=名称
@@ -855,7 +864,7 @@
                     q.page = 1;
                     saveQueue(q);
                     log('ℹ 主页无公开上传列表，改按「' + q.artistName + '」搜索收集…');
-                    return step();
+                    return nextCollectionPage(step);
                 }
                 var fresh = 0;
                 videos.forEach(function (v) {
@@ -870,9 +879,7 @@
                 q.page++;
                 saveQueue(q);   // 先推进页码再落盘：导航/刷新中断后直接从下一页继续，不会重复抓同一页误判 fresh===0
                 refreshQueueLock();
-                var next = step();
-                // 限速模式下翻页之间也等待间隔
-                return cfg.throttle ? delay(cfg.throttleSec * 1000).then(function () { return next; }) : next;
+                return nextCollectionPage(step);
             });
         }
         return step();
@@ -902,16 +909,7 @@
         return (c ^ 0xFFFFFFFF) >>> 0;
     }
     function strToBytes(s) {
-        var out = [];
-        for (var i = 0; i < s.length; i++) {
-            var code = s.charCodeAt(i);
-            if (code < 0x80) out.push(code);
-            else {
-                var bytes = unescape(encodeURIComponent(s[i]));
-                for (var j = 0; j < bytes.length; j++) out.push(bytes.charCodeAt(j));
-            }
-        }
-        return out;
+        return new TextEncoder().encode(s);
     }
     function u16(v) { return [v & 0xFF, (v >>> 8) & 0xFF]; }
     function u32(v) { return [v & 0xFF, (v >>> 8) & 0xFF, (v >>> 16) & 0xFF, (v >>> 24) & 0xFF]; }
@@ -928,7 +926,7 @@
                 .concat(u32(0x04034b50), u16(20), u16(0x0800), u16(0), u16(0), u16(0),
                     u32(crc), u32(data.length), u32(data.length), u16(nameBytes.length), u16(0));
             localChunks.push(new Uint8Array(local));
-            localChunks.push(new Uint8Array(nameBytes));
+            localChunks.push(nameBytes);
             localChunks.push(data);
             // 中央目录（46 字节 + 文件名）
             central = central
@@ -952,21 +950,55 @@
     }
 
     // 元数据收集器：批量任务期间累积 NFO 文本 + 封面/横幅图，任务完成后打包下载
-    var metaCollector = {
-        items: {},       // key: 目录/文件名, value: {data(Uint8Array), text?}
-        _order: [],
-        reset: function () { this.items = {}; this._order = []; },
-        putText: function (path, text) {
-            this.items[path] = { data: new Uint8Array(strToBytes(text)) };
-            if (this._order.indexOf(path) < 0) this._order.push(path);
-        },
-        putImage: function (path, bytes) {
-            if (!bytes) return;
-            this.items[path] = { data: bytes };
-            if (this._order.indexOf(path) < 0) this._order.push(path);
-        },
-        count: function () { return this._order.length; }
-    };
+    // 每项独立保存，队列只记索引，避免每次更新进度都重写整批图片。
+    var pendingMeta = new Map();
+    function metaKey(q, index) { return 'h1dl_meta_' + q.qid + '_' + index; }
+
+    function saveBatchMeta(q, index, entries) {
+        var key = metaKey(q, index);
+        if (!q.meta) q.meta = [];
+        q.meta.push(index);
+        try {
+            var encoded = entries.map(function (entry) {
+                var binary = '';
+                for (var i = 0; i < entry.data.length; i += 32768) {
+                    binary += String.fromCharCode.apply(null, entry.data.subarray(i, i + 32768));
+                }
+                return [entry.name, btoa(binary)];
+            });
+            GM_setValue(key, JSON.stringify(encoded));
+        } catch (e) {
+            pendingMeta.set(key, entries);
+            log('元数据持久化失败，刷新后可能丢失：' + e.message, true);
+        }
+    }
+
+    function loadBatchMeta(q) {
+        var files = new Map();
+        (q.meta || []).forEach(function (index) {
+            var key = metaKey(q, index);
+            var entries = pendingMeta.get(key);
+            if (!entries) {
+                var stored = GM_getValue(key, null);
+                if (!stored) throw new Error('找不到第 ' + (index + 1) + ' 项的元数据');
+                entries = JSON.parse(stored).map(function (pair) {
+                    var data = Uint8Array.from(atob(pair[1]), function (c) { return c.charCodeAt(0); });
+                    return { name: pair[0], data: data };
+                });
+            }
+            entries.forEach(function (entry) { files.set(entry.name, entry); });
+        });
+        return Array.from(files.values());
+    }
+
+    function discardBatchMeta(q) {
+        if (!q || !q.meta) return;
+        q.meta.forEach(function (index) {
+            var key = metaKey(q, index);
+            pendingMeta.delete(key);
+            GM_deleteValue(key);
+        });
+    }
 
     // 抓取图片二进制（封面/横幅）
     function fetchImageBytes(url) {
@@ -988,12 +1020,111 @@
         });
     }
 
-    /* ================================================================
-     *  浏览器直接下载（GM_xmlhttpRequest 取流 + <a download> 保存）
-     *  目的：不再用 GM_download（会被 Chrome 标记「由以下扩展程序下载」、
-     *  文件名可能被服务端 Content-Disposition 或 URL 编码弄成乱码），
-     *  改为把二进制取回后用 <a download> 交给浏览器原生下载，文件名完全可控。
-     * ================================================================ */
+    // 浏览器 API 模式直接交给下载管理器。尚未确认的提交不能在换页时盲目重发。
+    function nativeIssue() {
+        var mode = typeof GM_info !== 'undefined' && GM_info && GM_info.downloadMode;
+        if (mode !== 'browser') {
+            return '油猴下载模式为 ' + (mode || '未知') + '。请在篡改猴管理面板 → 设置 → 下载 → 下载模式选择 Browser API，授权后刷新网页。';
+        }
+        if (typeof GM_download !== 'function') return '未检测到 GM_download，请确认已更新脚本并刷新网页。';
+        return '';
+    }
+
+    function nativeError(code) {
+        var messages = {
+            not_enabled: '油猴未开启下载，请将下载模式设为 Browser API。',
+            not_supported: '当前浏览器或油猴版本不支持下载接口。',
+            not_permitted: '篡改猴没有浏览器下载权限，请检查扩展权限并刷新网页。',
+            not_whitelisted: '油猴未允许 .mp4 下载，请检查下载设置中的文件扩展名白名单。'
+        };
+        return Object.prototype.hasOwnProperty.call(messages, code) ? messages[code] : '';
+    }
+
+    // 只显示诊断字段，不把带签名的资源地址或完整响应写入日志。
+    function describeNativeError(code, event) {
+        var parts = [];
+        function add(value) {
+            if (typeof value !== 'string' && typeof value !== 'number') return;
+            var text = String(value).replace(/https?:\/\/[^\s]+/gi, '[链接]')
+                .replace(/(secure|token|signature|auth|key)=[^&\s]+/gi, '$1=***').trim().slice(0, 180);
+            if (text && text !== 'unknown' && parts.indexOf(text) < 0) parts.push(text);
+        }
+        add(nativeError(code) || code);
+        if (event) {
+            var details = event.details;
+            add(details);
+            [event, details, details && details.current].forEach(function (obj) {
+                if (!obj || typeof obj !== 'object') return;
+                add(obj.error);
+                add(obj.message);
+                add(obj.reason);
+                add(obj.status);
+                add(obj.statusText);
+            });
+        }
+        return parts.join(' · ') || '油猴返回 unknown，未提供具体原因，请按 Ctrl+J 查看浏览器下载记录';
+    }
+
+    function submitBrowserDownload(picked, target, batch) {
+        return new Promise(function (resolve) {
+            var q = loadQueue();
+            if (unloading || queueStopFlag || !q || q.stopped || q.qid !== batch.qid || !isQueueLockOwner()) {
+                resolve({ aborted: true });
+                return;
+            }
+            log('正在提交给浏览器下载管理器，按 Ctrl+J 可查看：' + target.filename);
+            var id = batch.item.id;
+            var settled = false, started = false;
+            q.native = { id: id, confirmed: false, target: target, quality: picked.quality };
+            saveQueue(q);
+            // 收到进度仅表示接管。留在本页时继续等待最终的 onload / onerror。
+            function onProgress(e) {
+                if (started || settled || unloading || !e || !e.loaded || !isQueueLockOwner()) return;
+                var current = loadQueue();
+                if (!current || current.qid !== batch.qid || !current.native || current.native.id !== id) return;
+                started = true;
+                current.native.confirmed = true;
+                saveQueue(current);
+                log('浏览器正在下载：' + target.filename + '，按 Ctrl+J 查看进度');
+            }
+            function finish(error, event) {
+                if (settled) return;
+                settled = true;
+                var cur = loadQueue();
+                if (!cur || cur.qid !== batch.qid || !cur.native || cur.native.id !== id || !isQueueLockOwner()) {
+                    resolve({ aborted: true });
+                    return;
+                }
+                delete cur.native;
+                if (!error) cur.items[batch.index].delivered = { target: target, quality: picked.quality };
+                saveQueue(cur);
+                if (!error) resolve({ ok: true, nativeComplete: true });
+                else if (!started && !batch.nativeFailed && nativeError(error) && !batch.browserOnly) {
+                    log('已切换到脚本分片下载。' + nativeError(error));
+                    resolve({ fallback: true });
+                } else {
+                    var message = describeNativeError(error, event);
+                    batch.nativeFailed = true;
+                    var details = event && event.details;
+                    var reason = typeof details === 'string' ? details :
+                        details && (details.error || details.reason || (details.current && details.current.error));
+                    batch.retryNetwork = /^(?:NETWORK_FAILED|NETWORK_TIMEOUT|NETWORK_DISCONNECTED)$/.test(reason || error) &&
+                        !/CANCEL|USER_|FORBIDDEN|BLOCKED/.test(message);
+                    resolve({ ok: false, error: message });
+                }
+            }
+            try {
+                GM_download({
+                    url: picked.url, name: target.filename, saveAs: false, conflictAction: 'uniquify',
+                    // Chrome 下载 API 禁止手动指定 Referer。
+                    onprogress: onProgress,
+                    onload: function () { finish(); },
+                    ontimeout: function () { finish('浏览器下载超时'); },
+                    onerror: function (e) { finish((e && e.error) || 'unknown', e); }
+                });
+            } catch (e) { finish(e.message || '浏览器下载失败'); }
+        });
+    }
 
     var progressEl = null;
 
@@ -1181,11 +1312,40 @@
         clearProgressLine();
     }
 
+    // GM 请求使用 arraybuffer。兼容返回 Blob 的实现，只检查响应开头，避免复制整个文件。
+    async function videoResponseError(r, offset) {
+        var data = r.data;
+        if (!data || !(data.byteLength || data.size)) return '视频响应为空';
+        if (/^content-type:\s*(?:text\/|application\/(?:[\w.-]+\+)?(?:json|xml)\b)/im.test(r.headers || '')) {
+            return '服务器返回了网页或错误信息';
+        }
+        if (r.status === 206 && offset) return '';
+        var prefix = data instanceof Blob ? await data.slice(0, 512).arrayBuffer() : data;
+        var bytes = new Uint8Array(prefix, 0, Math.min(prefix.byteLength, 512));
+        var sample = new TextDecoder().decode(bytes).trimStart();
+        return /^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<script\b|<\?xml|\{\s*")/i.test(sample)
+            ? '响应内容是网页或错误信息' : '';
+    }
+
     // 浏览器直接下载（支持 HTTP Range + IndexedDB 分片断点续传，不支持 Range 时自动整包回退）
-    function browserDownload(picked, target, cacheKey) {
+    function browserDownload(picked, target, cacheKey, batch) {
         if (unloading || queueStopFlag) return Promise.resolve({ ok: false, aborted: true, error: '已停止' });
         var key = cacheKey || (target.filename + '_' + (picked.quality || ''));
 
+        // 仅浏览器模式从原始直链提交，不读取、合并或删除已有的脚本断点。
+        if (batch && batch.browserOnly) {
+            var issue = nativeIssue();
+            if (issue) return Promise.resolve({ ok: false, error: issue });
+            return submitBrowserDownload(picked, target, batch);
+        }
+
+        function stopped() {
+            if (unloading || queueStopFlag) return true;
+            if (!batch) return false;
+            var current = loadQueue();
+            return !current || current.stopped || current.qid !== batch.qid || !isQueueLockOwner();
+        }
+        var sampleTime = Date.now(), sampleBytes = 0, rate = '';
         function fetchChunk(start, end, baseOffset, knownTotal, resumed) {
             return new Promise(function (resolve) {
                 if (unloading || queueStopFlag) { resolve({ aborted: true }); return; }
@@ -1208,13 +1368,20 @@
                         if (now - lastTick < 500) return;
                         lastTick = now;
                         var loaded = baseOffset + (p && p.loaded ? p.loaded : 0);
-                        var tot = knownTotal || (p && p.total ? baseOffset + p.total : 0);
+                        // 首个 206 返回的 total 可能只是分片长度，不当作文件长度。
+                        var tot = knownTotal;
+                        var elapsed = now - sampleTime;
+                        if (elapsed >= 1000 && loaded > sampleBytes) {
+                            rate = ' · ' + formatBytes((loaded - sampleBytes) * 1000 / elapsed) + '/s';
+                            sampleTime = now;
+                            sampleBytes = loaded;
+                        }
                         var pct = tot ? Math.min(99, Math.round(loaded * 100 / tot)) : null;
                         var prefix = resumed ? '⬇ 续传 ' : '⬇ ';
                         setProgressLine(prefix + target.filename + ' — ' +
                             (pct != null
                                 ? pct + '%（' + formatBytes(loaded) + ' / ' + formatBytes(tot) + '）'
-                                : formatBytes(loaded)));
+                                : formatBytes(loaded)) + rate);
                     },
                     onload: function (res) {
                         untrackXhr(handle);
@@ -1240,33 +1407,45 @@
             });
         }
 
+        // 同名、同画质也不能证明是同一视频，只使用视频 ID 对应的断点。
         return dlCache.get(key).then(function (rec) {
             var chunks = (rec && Array.isArray(rec.chunks) && rec.offset > 0) ? rec.chunks.slice() : [];
             var offset = chunks.length ? (rec.offset || 0) : 0;
             var total = chunks.length ? (rec.total || 0) : 0;
-            // 防御：异常残余缓存若 offset >= total，重置从 0 开始避免发出非法 Range
-            if (total > 0 && offset >= total) {
+            // 缓存记录的偏移必须和实际分片长度一致。
+            var cachedSize = chunks.reduce(function (sum, part) {
+                return sum + (part && (part.byteLength || part.size) || 0);
+            }, 0);
+            if (cachedSize !== offset || (total > 0 && offset >= total)) {
                 chunks = []; offset = 0; total = 0;
             }
             var resumed = offset > 0 && (!total || offset < total);
             var retried416 = false;
+            sampleBytes = offset;
 
+            if (!resumed && batch && cfg.preferNative && !nativeIssue()) {
+                return submitBrowserDownload(picked, target, batch).then(function (r) {
+                    return r.fallback ? step() : r;
+                });
+            }
             if (resumed) {
+                if (batch && cfg.preferNative) log('这个视频之前没下完，脚本会接着下载。要从头下载，请选「仅浏览器下载」。');
                 var pct0 = total ? Math.round(offset * 100 / total) : 0;
                 log('↻ 检测到未完成缓存，从 ' + (total ? pct0 + '%（' + formatBytes(offset) + ' / ' + formatBytes(total) + '）' : formatBytes(offset)) + ' 断点续传: ' + target.filename);
                 setProgressLine('⬇ 续传 ' + target.filename + ' — ' + (total ? pct0 + '%' : formatBytes(offset)) + '…');
             } else {
-                setProgressLine('⬇ 浏览器下载 ' + target.filename + ' — 连接中…');
+                setProgressLine('⬇ 脚本分片下载 ' + target.filename + ' — 连接中…');
             }
 
             function step() {
-                if (unloading || queueStopFlag) {
+                if (stopped()) {
                     clearProgressLine();
                     return Promise.resolve({ ok: false, aborted: true, error: '已停止' });
                 }
                 var end = total ? Math.min(offset + DL_CHUNK_SIZE - 1, total - 1) : (offset + DL_CHUNK_SIZE - 1);
-                return fetchChunk(offset, end, offset, total, resumed).then(function (r) {
-                    if (r.aborted || unloading || queueStopFlag) {
+                return fetchChunk(offset, end, offset, total, resumed).then(async function (r) {
+                    if (r.status === 200 || r.status === 206) r.error = await videoResponseError(r, offset);
+                    if (r.aborted || stopped()) {
                         clearProgressLine();
                         return { ok: false, aborted: true, error: '已停止' };
                     }
@@ -1277,6 +1456,7 @@
                     // 416 Range Not Satisfiable：文件可能变更，清空缓存从 0 重试一次
                     if (r.status === 416 && !retried416) {
                         retried416 = true;
+                        sampleTime = Date.now(); sampleBytes = 0; rate = '';
                         chunks = []; offset = 0; total = 0; resumed = false;
                         return dlCache.del(key).then(step);
                     }
@@ -1284,10 +1464,10 @@
                     if (r.status === 200) {
                         clearProgressLine();
                         var fullData = r.data;
-                        if (!fullData) return { ok: false, error: '响应为空' };
                         var fullBlob = fullData instanceof Blob ? fullData : new Blob([fullData], { type: 'video/mp4' });
                         try {
                             saveBlobAsFile(fullBlob, target.filename);
+                            markDelivered(batch, target, picked.quality);
                         } catch (e) {
                             return { ok: false, error: e.message || String(e) };
                         }
@@ -1299,21 +1479,29 @@
                     if (r.status === 206) {
                         var buf = r.data;
                         var byteLen = buf ? (buf.byteLength || buf.size || 0) : 0;
-                        if (!buf || !byteLen) {
-                            clearProgressLine();
-                            return { ok: false, error: '分片响应为空' };
-                        }
                         var cr = parseContentRange(r.headers);
-                        if (cr && cr.total) total = cr.total;
+                        // 只拼接连续且长度可验证的分片。
+                        if (!cr || !Number.isSafeInteger(cr.total) || cr.total <= cr.end ||
+                            cr.start !== offset || cr.end > end || cr.end - cr.start + 1 !== byteLen ||
+                            (total && total !== cr.total)) {
+                            clearProgressLine();
+                            if (cr && total && cr.total && total !== cr.total) {
+                                return dlCache.del(key).then(function () {
+                                    return { ok: false, error: '文件大小已变化，已清除旧断点，请重试' };
+                                });
+                            }
+                            return { ok: false, error: '分片范围或长度不匹配，请重试' };
+                        }
+                        total = cr.total;
                         chunks.push(buf);
                         offset += byteLen;
 
-                        var done = total ? (offset >= total) : (byteLen < DL_CHUNK_SIZE);
-                        if (done) {
+                        if (offset === total) {
                             clearProgressLine();
                             var finalBlob = new Blob(chunks, { type: 'video/mp4' });
                             try {
                                 saveBlobAsFile(finalBlob, target.filename);
+                                markDelivered(batch, target, picked.quality);
                             } catch (e) {
                                 return { ok: false, error: e.message || String(e) };
                             }
@@ -1339,31 +1527,34 @@
         var base = target.filename.replace(/\.mp4$/i, '');
         var prefix = target.subDir ? target.subDir + '/' : '';
         // NFO（纯文本）
-        metaCollector.putText(prefix + base + '.nfo', buildNfo(info));
+        var entries = [{ name: prefix + base + '.nfo', data: strToBytes(buildNfo(info)) }];
         // 封面 + 横幅（抓二进制）
         var jobs = [];
         if (info.cover) {
             var ext = (info.cover.match(/\.(jpe?g|png|webp)(\?|$)/i) || [])[1] || 'jpg';
             jobs.push(fetchImageBytes(info.cover).then(function (b) {
-                if (b) metaCollector.putImage(prefix + base + '-poster.' + ext, b);
+                if (b) entries.push({ name: prefix + base + '-poster.' + ext, data: b });
             }));
         }
         if (info.banner && info.banner !== info.cover) {
             var ext2 = (info.banner.match(/\.(jpe?g|png|webp)(\?|$)/i) || [])[1] || 'jpg';
             jobs.push(fetchImageBytes(info.banner).then(function (b) {
-                if (b) metaCollector.putImage(prefix + base + '-banner.' + ext2, b);
+                if (b) entries.push({ name: prefix + base + '-banner.' + ext2, data: b });
             }));
         }
-        return Promise.all(jobs);
+        return Promise.all(jobs).then(function () { return entries; });
+    }
+
+    // 手动导出当前快照，不清除批量任务仍需使用的文件。
+    function exportCurrentMeta() {
+        var q = loadQueue();
+        if (!q || !q.meta || !q.meta.length) { toast('暂无已收集的元数据'); return; }
+        try { exportMetaZip(loadBatchMeta(q)); }
+        catch (e) { log('读取元数据失败：' + e.message, true); }
     }
 
     // 打包并下载元数据 zip
-    function exportMetaZip() {
-        var paths = metaCollector._order;
-        if (!paths.length) { toast('暂无已收集的元数据'); return Promise.resolve(false); }
-        var entries = paths.map(function (p) {
-            return { name: p, data: metaCollector.items[p].data };
-        });
+    function exportMetaZip(entries) {
         try {
             var zipBytes = buildZip(entries);
             var blob = new Blob([zipBytes], { type: 'application/zip' });
@@ -1372,16 +1563,17 @@
             a.href = url;
             a.download = 'hanime1-metadata-' + new Date().toISOString().slice(0, 10) + '.zip';
             document.body.appendChild(a);
-            a.click();
-            document.body.removeChild(a);
-            setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+            try { a.click(); }
+            finally {
+                document.body.removeChild(a);
+                setTimeout(function () { URL.revokeObjectURL(url); }, 2000);
+            }
             log('✓ 已导出元数据 zip：' + entries.length + ' 个文件（解压后整目录拖入下载目录即可）', 'ok');
             toast('元数据 zip 已下载（' + entries.length + ' 个文件）');
-            metaCollector.reset();
-            return Promise.resolve(true);
+            return true;
         } catch (e) {
             log('✗ 打包 zip 失败: ' + e.message, true);
-            return Promise.resolve(false);
+            return false;
         }
     }
 
@@ -1410,15 +1602,26 @@
         return options;
     }
 
-    function downloadOne(info, index) {
-        var picked = pickSource(info);
+    // 先记录视频交付，再等待封面或清理缓存。队列中只留画质和目标名，不存临时直链。
+    function markDelivered(batch, target, quality) {
+        if (!batch || !isQueueLockOwner()) return;
+        var q = loadQueue();
+        if (!q || q.qid !== batch.qid) return;
+        var item = q.items[batch.index];
+        if (!item || item.id !== batch.item.id) return;
+        item.delivered = { target: target, quality: quality };
+        saveQueue(q);
+    }
+
+    function downloadOne(info, index, batch) {
+        var picked = pickSource(info, batch && batch.item.quality);
         if (!picked) {
             log('✗ 未找到视频源: ' + info.title, true);
             statFailed();
             return Promise.resolve(false);
         }
         info.quality = picked.quality;
-        var target = buildFileTarget(info, index);
+        var target = buildFileTarget(info, batch && batch.item.single ? null : index);
         // 浏览器模式不能创建子目录：模板里的目录降级成文件名前缀（NFO/封面 zip 同步扁平）
         if (cfg.mode === 'browser') target = flattenTarget(target);
 
@@ -1427,9 +1630,13 @@
         // 关闭「导出元数据」时直接跳过——否则收集器为空，手动下载会误报「暂无已收集的元数据」
         function afterMeta() {
             if (!cfg.exportMeta) return Promise.resolve(true);
-            return collectMetaForZip(info, target).then(function () {
-                return (index == null && metaCollector.count() > 0) ? exportMetaZip() : null;
-            }).then(function () { return true; });
+            return collectMetaForZip(info, target).then(function (entries) {
+                if (entries && entries.length) {
+                    if (index == null) exportMetaZip(entries);
+                    else if (batch) batch.entries = entries;
+                }
+                return true;
+            });
         }
 
         // 实验性：MediaCenter 登记模式 —— aria2 下载到服务器路径，完成后自动登记（配合 aria2 使用）
@@ -1450,6 +1657,7 @@
             var options = buildAria2Options(target);
 
             return aria2Rpc('aria2.addUri', ['token:' + cfg.aria2Secret, [picked.url], options]).then(function () {
+                if (batch) markDelivered(batch, target, picked.quality);
                 log('✓ 已推送至 aria2: ' + target.display + ' (' + picked.quality + ')', 'ok');
                 statPushed();
                 return afterMeta();
@@ -1461,30 +1669,55 @@
             });
         }
 
-        // 浏览器直接下载：分片断点续传取二进制后由浏览器原生下载，文件名完全可控且带进度
-        var dlKey = (info.id || target.filename) + '_' + picked.quality;
-        return browserDownload(picked, target, dlKey).then(function (r) {
+        // 已交给下载管理器的任务只恢复元数据处理，避免重新提交。
+        var dlKey = (info.id || (batch && batch.item.id) || target.filename) + '_' + picked.quality;
+        var transfer = batch && batch.submitted ? Promise.resolve({ ok: true, submitted: true })
+            : browserDownload(picked, target, dlKey, batch);
+        return transfer.then(function (r) {
+            // 只有浏览器明确报告网络中断才重试一次。取消、权限错误、结果未知不能重新提交。
+            if (!batch || !batch.retryNetwork || r.ok || r.aborted || unloading || queueStopFlag) return r;
+            log('浏览器报告网络中断，2 秒后重试一次：' + target.filename);
+            return delay(2000).then(function () {
+                batch.retryNetwork = false;
+                return submitBrowserDownload(picked, target, batch);
+            });
+        }).then(function (r) {
             if (r.aborted || unloading || queueStopFlag) return null;
             if (!r.ok) {
-                log('✗ 浏览器下载失败(' + target.filename + '): ' + r.error + '，建议改用 aria2 模式', true);
+                log('✗ 浏览器下载失败(' + target.filename + '): ' + r.error, true);
+                if (batch && batch.browserOnly) toast(r.error);
                 statFailed();
                 return false;
             }
-            log('✓ ' + (r.resumed ? '断点续传完成' : '下载完成') + ': ' + target.filename + '（' + formatBytes(r.size) + '）', 'ok');
+            if (r.nativeComplete) log('✓ 浏览器下载完成：' + target.filename, 'ok');
+            else if (r.submitted) log('已交给浏览器：' + target.filename + '，请在下载列表确认结果');
+            else log('✓ ' + (r.resumed ? '断点续传完成' : '下载完成') + ': ' + target.filename + '（' + formatBytes(r.size) + '）', 'ok');
             statPushed();
             return afterMeta();
         });
     }
 
     // 抓取单个视频信息并推送下载；返回 Promise<boolean|null>（null = 页面跳转中断，不记失败）
-    function processItem(item, idx) {
-        return gmFetchWithRetry(item.url).then(function (html) {
-            if (unloading) return null;
-            var info = parseWatchPage(html, item.url);
+    function processItem(item, idx, batch) {
+        var initial = item.single && watchInfo.get(item.id);
+        watchInfo.delete(item.id);
+        var source = initial ? Promise.resolve(initial) : gmFetchWithRetry(item.url).then(function (html) {
+            return parseWatchPage(html, item.url);
+        });
+        return source.then(function (info) {
+            var q = loadQueue();
+            if (unloading || queueStopFlag || !q || q.stopped || q.qid !== batch.qid || !isQueueLockOwner()) return null;
             if (!info.title) info.title = item.title;
             // 竖屏封面来自列表页卡片（image/cover/{id}.jpg），视频页没有
             if (item.cover && !info.cover) info.cover = item.cover;
-            return downloadOne(info, idx);
+            if (item.delivered) {
+                info.quality = item.delivered.quality;
+                return collectMetaForZip(info, item.delivered.target).then(function (entries) {
+                    batch.entries = entries;
+                    return true;
+                });
+            }
+            return downloadOne(info, idx, batch);
         }).catch(function (e) {
             if (unloading || (e && e.aborted)) return null;
             log('✗ 获取信息失败: ' + item.title + ' — ' + e.message, true);
@@ -1561,7 +1794,14 @@
         } catch (e) { return null; }
     }
     function saveQueue(q) { GM_setValue(QUEUE_KEY, JSON.stringify(q)); }
+    function replaceQueue(q) {
+        var previous = loadQueue();
+        saveQueue(q);
+        discardBatchMeta(previous);
+    }
     function clearQueue() {
+        watchInfo.clear();
+        discardBatchMeta(loadQueue());
         GM_deleteValue(QUEUE_KEY);
         queueRunning = false;
         queueStopFlag = false;
@@ -1577,14 +1817,76 @@
         return q.phase === 'push' && queueDoneCount(q) >= q.items.length;
     }
 
+    // 单条下载也先持久化。临时直链只留在当前页，换页后重新解析播放页。
+    var watchInfo = new Map();
+    function enqueueWatch(info, quality) {
+        if (!info.id) { toast('无法识别视频 ID'); return; }
+        expandLogPanel();
+        var item = { id: info.id, url: SITE + '/watch?v=' + info.id, title: info.title, quality: quality, single: true };
+        var q = loadQueue();
+        if (!q) {
+            watchInfo.clear();
+            watchInfo.set(item.id, info);
+            startBatch([item]);
+            return;
+        }
+        if (q.phase !== 'push' || (q.mode && q.mode !== 'browser')) {
+            toast('已有其他任务，请先完成当前队列');
+            return;
+        }
+        var existing = q.items.find(function (it) { return it.id === item.id; });
+        if (!existing) {
+            q.items.push(item);
+            saveQueue(q);
+            if (isQueueLockOwner()) watchInfo.set(item.id, info);
+            renderStats();
+            log('已加入下载队列：' + item.title + ' ' + quality);
+        } else if (q.done[item.id] || !q.stopped) {
+            toast('此视频已在当前队列中');
+        }
+        if (q.stopped) log('队列已暂停，点击「继续」恢复');
+        else autoResume();
+    }
+
     // 启动批量推送（勾选下载 / 作者全部下载 共用入口）
-    function startBatch(items) {
+    function canStartCollection() {
+        if (!loadQueue()) return true;
+        expandLogPanel();
+        toast('已有任务，请先完成或清空当前队列再收集列表');
+        return false;
+    }
+
+    function startBatch(items, collectionId) {
         if (!items.length) { toast('没有可下载的视频'); return; }
+        var current = loadQueue();
+        if (collectionId && (!current || current.qid !== collectionId || current.stopped || !isQueueLockOwner())) return;
+        var append = current && !collectionId;
+        if (append && (current.phase !== 'push' || (current.mode && current.mode !== cfg.mode))) {
+            toast('已有其他任务，请先完成或清空当前队列');
+            return;
+        }
+        var seen = new Set(append ? current.items.map(function (it) { return String(it.id); }) : []);
+        items = items.filter(function (it) {
+            if (!it || !it.id || seen.has(String(it.id))) return false;
+            seen.add(String(it.id));
+            return true;
+        });
+        if (!items.length) { toast('这些视频已在队列中'); return; }
+        if (append) {
+            current.items = current.items.concat(items);
+            saveQueue(current);
+            expandLogPanel();
+            renderStats();
+            log('已追加 ' + items.length + ' 个视频' + (current.stopped ? '，点击「继续」恢复下载' : ''));
+            if (!current.stopped) autoResume();
+            return;
+        }
         unloading = false;
         queueStopFlag = false;
         acquireQueueLock(true);
-        saveQueue({
+        replaceQueue({
             phase: 'push',
+            mode: cfg.mode,
             qid: 'q' + Date.now() + '-' + Math.floor(Math.random() * 1e6),  // 队列唯一标识：防止旧 worker 把结果写进被替换的新队列
             items: items,
             done: {},
@@ -1603,6 +1905,11 @@
         if (queueRunning || unloading) return;
         var q = loadQueue();
         if (!q || q.phase !== 'push' || !q.items.length) return;
+        if (q.mode && q.mode !== cfg.mode) {
+            log('请切回原下载方式 ' + q.mode + ' 后点击「继续」', true);
+            releaseQueueLock();
+            return;
+        }
         if (!acquireQueueLock(false)) return;
         var qid = q.qid;                    // 本次运行的队列标识：识别队列是否已被新批次替换
         queueRunning = true;
@@ -1611,10 +1918,13 @@
         expandLogPanel();
 
         var remaining = q.items.length - queueDoneCount(q);
+        var interrupted = false;
         log('==== 批量任务' + (resumed ? '（跨页恢复，剩余 ' + remaining + ' 个）' : '开始，共 ' + q.items.length + ' 个视频') +
             (cfg.throttle ? '（限速: 任务间隔 ' + cfg.throttleSec + 's）' : '') + ' ====');
         if (cfg.mode === 'browser') {
-            log('ℹ 浏览器模式：保存到浏览器默认下载目录，不支持子目录' +
+            if (!cfg.browserOnly && cfg.preferNative && nativeIssue()) log('使用脚本分片下载。' + nativeIssue());
+            log('ℹ ' + modeBadgeText() +
+                '，保存到浏览器默认下载目录，不支持子目录' +
                 (/[\/\\]/.test(cfg.renameTpl || '') ? '，模板里的目录会平铺成「目录 - 文件名」' : '') +
                 '；NFO/封面 zip 与视频同名同层');
         }
@@ -1624,7 +1934,7 @@
         function claim() {
             if (unloading || !isQueueLockOwner()) return -1;
             var qq = loadQueue();
-            if (!qq || qq.qid !== qid) return -1;   // 队列已被新批次替换：停止认领
+            if (!qq || qq.stopped || qq.qid !== qid) return -1;   // 队列已被新批次替换：停止认领
             for (var i = 0; i < qq.items.length; i++) {
                 var it = qq.items[i];
                 if (!qq.done[it.id] && !qq.doing[it.id]) {
@@ -1640,52 +1950,86 @@
         function finishIfNeeded() {
             if (unloading) return;
             var qq = loadQueue();
-            if (!qq || qq.qid !== qid) return;
+            if (!qq || qq.qid !== qid || !isQueueLockOwner()) return;
             if (queueFinished(qq)) {
-                log('==== 批量任务结束: 成功推送 ' + qq.ok + '/' + qq.items.length + ' ====');
-                toast('批量下载完成: 已推送 ' + qq.ok + '/' + qq.items.length);
-                clearQueue();
-                // 批量完成后自动打包导出元数据 zip（NFO + 封面 + 横幅）
-                if (cfg.exportMeta && metaCollector.count() > 0) {
-                    exportMetaZip();
+                if (cfg.exportMeta && qq.meta && qq.meta.length) {
+                    try {
+                        if (!exportMetaZip(loadBatchMeta(qq))) throw new Error('ZIP 导出失败');
+                    } catch (e) {
+                        qq.stopped = true;
+                        saveQueue(qq);
+                        queueStopFlag = true;
+                        log('元数据导出失败，队列已保留，可继续任务重试：' + e.message, true);
+                        return;
+                    }
                 }
+                var summary = '队列处理结束，成功 ' + qq.ok + '/' + qq.items.length;
+                if (qq.handedOff) summary += '，另有 ' + qq.handedOff + ' 项已提交，结果请在浏览器下载列表确认';
+                log(summary);
+                toast(summary);
+                clearQueue();
             }
         }
 
         function worker() {
             if (unloading || queueStopFlag || !isQueueLockOwner()) return Promise.resolve();
             var qq = loadQueue();
-            if (!qq || qq.qid !== qid || queueFinished(qq)) return Promise.resolve();
+            if (!qq || qq.stopped || qq.qid !== qid || queueFinished(qq)) return Promise.resolve();
             var i = claim();
             if (i < 0) return Promise.resolve();
             var item = qq.items[i];
-            return processItem(item, i).then(function (ok) {
+            if (item.single) log('处理单条下载：' + item.title + ' ' + item.quality);
+            var batch = { item: item, index: i, qid: qid, browserOnly: cfg.mode === 'browser' && cfg.browserOnly, submitted: qq.native && qq.native.id === item.id && qq.native.confirmed };
+            // 已交给浏览器的任务只补收元数据，不再提交第二次。
+            if (batch.submitted) {
+                log('切页前浏览器已接管 ' + item.title + '，请按 Ctrl+J 确认结果');
+                if (qq.native.target) item.delivered = qq.native;
+            }
+            if (item.delivered && !batch.submitted) log('视频已处理，跳过重复下载：' + item.delivered.target.filename);
+            var job = (item.delivered || batch.submitted) && !cfg.exportMeta
+                ? Promise.resolve(true) : processItem(item, i, batch);
+            return job.then(function (ok) {
                 // 页面正在跳转/刷新，或请求被卸载/手动停止中止：不写入 done/fail，保留给续传
                 if (unloading) return;
                 if (ok === null) {
                     var qs = loadQueue();
-                    if (qs && qs.qid === qid && qs.doing && qs.doing[item.id]) {
+                    if (isQueueLockOwner() && qs && qs.qid === qid && qs.doing && qs.doing[item.id]) {
+                        interrupted = true;
                         delete qs.doing[item.id];
                         saveQueue(qs);
                     }
                     return;
                 }
                 var q2 = loadQueue();
-                if (!q2 || q2.qid !== qid) return;   // 队列已被新批次替换：丢弃本次结果，避免污染新队列
+                if (!q2 || q2.qid !== qid || !isQueueLockOwner()) return;   // 队列已被新批次替换：丢弃本次结果，避免污染新队列
                 delete q2.doing[item.id];
+                if (!ok && (item.single || batch.browserOnly || batch.nativeFailed || batch.submitted || q2.items[i].delivered)) {
+                    q2.stopped = true;
+                    queueStopFlag = true;
+                    saveQueue(q2);
+                    log('下载未完成，任务已保留，可点击「继续」重试', true);
+                    return;
+                }
+                if (q2.native && q2.native.id === item.id) {
+                    if (q2.native.confirmed) q2.handedOff = (q2.handedOff || 0) + 1;
+                    delete q2.native;
+                }
+                delete q2.items[i].delivered;
                 q2.done[item.id] = 1;
                 if (ok) {
-                    q2.ok++;
-                    recordCompletedId(item.id);
-                    uncheckById(item.id);
+                    if (batch.entries) saveBatchMeta(q2, i, batch.entries);
+                    if (!batch.submitted) {
+                        q2.ok++;
+                        recordCompletedId(item.id);
+                        uncheckById(item.id);
+                    }
                 } else {
                     q2.fail++;
                 }
                 saveQueue(q2);
                 refreshQueueLock();
                 renderStats();
-                finishIfNeeded();
-                if (unloading || queueStopFlag || queueFinished(loadQueue() || {})) return;
+                if (unloading || queueStopFlag || q2.stopped || queueFinished(q2)) return;
                 if (cfg.throttle) return delay(cfg.throttleSec * 1000).then(worker);
                 return worker();
             });
@@ -1702,14 +2046,20 @@
             if (unloading) { stopLockHeartbeat(); return; }
             finishIfNeeded();
             var qn = loadQueue();
-            if (queueStopFlag && qn && qn.qid === qid) {
+            if (qn && qn.qid === qid && (queueStopFlag || qn.stopped)) {
                 releaseQueueLock();
                 log('==== 批量队列已停止（进度已保留，可通过菜单「继续批量任务」恢复）====', true);
             } else if (!qn) {
                 releaseQueueLock();
             }
+            if (interrupted && qn && qn.qid === qid && !qn.stopped && isQueueLockOwner()) {
+                releaseQueueLock();
+                log('下载请求已中断，保留进度。可点击「继续」重新连接。', true);
+                return;
+            }
             // 停止/运行期间用户启动了新批次：startBatch 的 runQueue 当时因 queueRunning 被跳过，这里接力启动
-            if (qn && qn.phase === 'push' && qn.qid !== qid && !qn.stopped && !queueFinished(qn)) {
+            if (qn && qn.phase === 'push' && !qn.stopped && !queueFinished(qn) &&
+                (qn.qid !== qid || (isQueueLockOwner() && !Object.keys(qn.doing).length))) {
                 log('==== 检测到新的批量任务，自动开始 ====', true);
                 runQueue(true);
             }
@@ -1738,7 +2088,7 @@
             // 注意：不在此清 doing——在途 aria2/抓取 worker 仍在收尾；
             // 浏览器下载已被立即中止，对应 worker 会清理自身 doing 并保留分片断点
             saveQueue(q);
-            log('停止请求已发出，已中止当前下载并保留进度…', true);
+            log(q.native ? '已暂停队列，浏览器已接管的任务请在下载列表中操作' : '停止请求已发出，进度已保留…', true);
         } else {
             // collect / collectList：标记停止（不删队列，翻页循环检查标志后自然退出）
             q.stopped = true;
@@ -1765,8 +2115,17 @@
         var q = loadQueue();
         if (!q) { toast('当前没有待处理的任务'); return; }
         unloading = false;
-        acquireQueueLock(true);   // 用户主动恢复：接管队列执行权
+        if (isLockedByOtherTab()) { toast('另一标签页正在下载，无需重复启动'); return; }
+        if (queueRunning && !queueStopFlag) { toast('队列正在运行'); return; }
+        acquireQueueLock(true);
         if (q.phase === 'push') {
+            if (q.native && !q.native.confirmed) {
+                if (queueRunning || !confirm('上一次提交未收到浏览器确认。请先检查浏览器下载列表，确认没有此任务后再重试。是否重新提交？')) {
+                    if (!queueRunning) releaseQueueLock();
+                    return;
+                }
+                delete q.native;
+            }
             q.stopped = false;
             if (!queueRunning) q.doing = {};   // 仅当无在途 worker（跨页恢复）时才清认领标记，避免在途任务被二次认领
             saveQueue(q);
@@ -1788,11 +2147,17 @@
     }
 
     // 页面加载 / 切回前台时的自动续传入口
+    var lockRetry;
     function autoResume() {
+        clearTimeout(lockRetry);
         if (unloading || queueRunning || collectRunning) return;
         var q = loadQueue();
         if (!q) return;
         expandLogPanel();
+        if (!q.stopped && isLockedByOtherTab()) {
+            // 页面异常关闭时可能没有 pagehide，租约到期后自动接力。
+            lockRetry = setTimeout(autoResume, LOCK_TTL + 200);
+        }
         if (q.phase === 'collect') {
             if (q.stopped) {
                 log('检测到已暂停的作者列表收集（已收集 ' + (q.items || []).length + ' 个，第 ' + (q.page || 1) + ' 页），可通过菜单「继续批量任务」恢复', true);
@@ -1820,6 +2185,8 @@
                 log('检测到已手动暂停的批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），可通过菜单「继续批量任务」恢复', true);
             } else if (isLockedByOtherTab()) {
                 log('检测到另一标签页正在执行批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），本页暂不重复启动');
+            } else if (q.native && !q.native.confirmed) {
+                log('切页时尚未收到浏览器确认。请检查浏览器下载列表，若未开始，请点「继续」重试。', true);
             } else if (acquireQueueLock(false)) {
                 log('检测到未完成的批量任务（已完成 ' + queueDoneCount(q) + '/' + q.items.length + '），自动继续推送…', true);
                 q.doing = {};
@@ -1835,6 +2202,34 @@
      * ================================================================ */
 
     var logPanel = null, logBody = null;
+    var LOG_KEY = 'h1dl_recent_log';
+    var recentLines = [];
+
+    function restoreLog() {
+        try {
+            var saved = JSON.parse(GM_getValue(LOG_KEY, 'null'));
+            if (!saved) return;
+            if (Date.now() - saved.time > 30 * 60 * 1000) { GM_deleteValue(LOG_KEY); return; }
+            recentLines = saved.lines.slice(-30);
+            recentLines.forEach(function (entry) {
+                var line = document.createElement('div');
+                line.className = entry.cls;
+                line.textContent = entry.text;
+                logBody.appendChild(line);
+            });
+            if (saved.open) expandLogPanel();
+            logBody.scrollTop = logBody.scrollHeight;
+        } catch (e) { recentLines = []; }
+    }
+
+    function rememberLog() {
+        if (!recentLines.length || unloading) return;
+        try {
+            GM_setValue(LOG_KEY, JSON.stringify({
+                time: Date.now(), open: !logPanel.classList.contains('h1dl-collapsed'), lines: recentLines
+            }));
+        } catch (e) { /* 日志写入失败不能打断下载 */ }
+    }
     var stat = { pushed: 0, failed: 0 };
 
     function renderStats() {
@@ -1843,7 +2238,7 @@
         var html = '';
         var q = loadQueue();
         if (q && q.phase === 'push') {
-            html += '队列 <b>' + queueDoneCount(q) + '/' + q.items.length + '</b> · ';
+            html += '<span class="h1dl-queue-label">队列 </span><b>' + queueDoneCount(q) + '/' + q.items.length + '</b> · ';
         }
         html += '已推送 <b class="h1dl-stat-ok">' + stat.pushed + '</b> · 失败 <b class="h1dl-stat-err">' + stat.failed + '</b>';
         el.innerHTML = html;
@@ -1860,13 +2255,16 @@
     function statFailed() { stat.failed++; renderStats(); }
 
     function ensureLogPanel() {
-        if (logPanel) return;
+        if (logPanel) {
+            if (!logPanel.parentNode || logPanel.isConnected === false) document.body.appendChild(logPanel);
+            return;
+        }
         logPanel = document.createElement('div');
         logPanel.id = 'h1dl-log';
         logPanel.innerHTML =
             '<div class="h1dl-log-head">' +
             '  <span>下载日志 <span id="h1dl-stat"></span></span>' +
-            '  <span><span class="h1dl-log-stop">停止</span> · <span class="h1dl-log-clearq">清空队列</span> · <span class="h1dl-log-zip">导出zip</span> · <span class="h1dl-log-clear">清空日志</span> · <span class="h1dl-log-toggle">收起</span></span>' +
+            '  <span class="h1dl-log-actions"><span class="h1dl-log-stop">停止</span><span class="h1dl-log-resume">继续</span><span class="h1dl-log-clearq">清空队列</span><span class="h1dl-log-zip">导出zip</span><span class="h1dl-log-clear">清空日志</span><span class="h1dl-log-toggle">收起</span></span>' +
             '</div>' +
             '<div class="h1dl-log-body"></div>';
         document.body.appendChild(logPanel);
@@ -1874,12 +2272,16 @@
         logPanel.querySelector('.h1dl-log-toggle').addEventListener('click', function () {
             var collapsed = logPanel.classList.toggle('h1dl-collapsed');
             this.textContent = collapsed ? '展开' : '收起';
+            rememberLog();
         });
         logPanel.querySelector('.h1dl-log-stop').addEventListener('click', stopQueue);
+        logPanel.querySelector('.h1dl-log-resume').addEventListener('click', resumeQueue);
         logPanel.querySelector('.h1dl-log-clearq').addEventListener('click', clearQueueTask);
-        logPanel.querySelector('.h1dl-log-zip').addEventListener('click', exportMetaZip);
+        logPanel.querySelector('.h1dl-log-zip').addEventListener('click', exportCurrentMeta);
         logPanel.querySelector('.h1dl-log-clear').addEventListener('click', function () {
             logBody.innerHTML = '';
+            recentLines = [];
+            GM_deleteValue(LOG_KEY);
             stat.pushed = 0; stat.failed = 0;
             renderStats();
         });
@@ -1899,6 +2301,12 @@
         logBody.appendChild(line);
         logBody.scrollTop = logBody.scrollHeight;
         while (logBody.children.length > 200) logBody.removeChild(logBody.firstChild);
+        // 不把请求链接或接口错误内容写进跨页日志。
+        if (!level || level === 'ok') {
+            recentLines.push({ cls: cls, text: line.textContent.replace(/https?:\/\/[^\s]+/gi, '[链接]').slice(0, 400) });
+            if (recentLines.length > 30) recentLines.shift();
+            rememberLog();
+        }
         console.log('[h1dl] ' + msg);
     }
 
@@ -1920,7 +2328,9 @@
 
     function modeBadgeText() {
         if (cfg.mediaCenter) return 'aria2 · MC';
-        return cfg.mode === 'browser' ? '浏览器' : 'aria2';
+        if (cfg.mode !== 'browser') return 'aria2';
+        if (cfg.browserOnly) return nativeIssue() ? '浏览器下载不可用' : '仅浏览器下载';
+        return cfg.preferNative && !nativeIssue() ? '自动选择' : '脚本续传';
     }
     function refreshModeBadges() {
         var txt = modeBadgeText();
@@ -1940,7 +2350,7 @@
             '    <div class="h1dl-dlg-brand">',
             '      <span class="h1dl-dlg-icon">⬇</span>',
             '      <div>',
-            '        <h3>hanime1 批量下载 <span class="h1dl-ver-pill">v1.5.0</span></h3>',
+            '        <h3>hanime1 批量下载 <span class="h1dl-ver-pill">v1.5.4</span></h3>',
             '        <div class="h1dl-dlg-sub">下载引擎 · 命名模板 · 元数据与跨页续传</div>',
             '      </div>',
             '    </div>',
@@ -1964,7 +2374,14 @@
             '        <label class="h1dl-row"><span>保存目录</span><input id="h1dl-dir" placeholder="留空 = 默认目录，如 D:\\hanime"></label>',
             '        <label class="h1dl-row"><span>代理（all-proxy）</span><input id="h1dl-proxy" placeholder="http://127.0.0.1:7890"></label>',
             '      </div>',
-            '      <div id="h1dl-browser-hint" class="h1dl-callout" style="display:none">浏览器模式默认保存到<b>浏览器下载目录</b>，支持 8MB 分片断点续传（刷新/切页不重下）；不支持建子目录，重命名里的 <code>/</code> 会自动平铺为文件名。</div>',
+            '      <div id="h1dl-browser-hint" style="display:none">',
+            '        <label class="h1dl-row"><span>下载模式</span><select id="h1dl-native">',
+            '          <option value="auto">自动选择</option>',
+            '          <option value="only">仅浏览器下载</option>',
+            '          <option value="chunks">脚本续传</option>',
+            '        </select></label>',
+            '        <div class="h1dl-callout" id="h1dl-backend-status"></div>',
+            '      </div>',
             '    </div>',
             '    <div class="h1dl-card">',
             '      <div class="h1dl-card-hd"><span>画质 · 限速 · 命名</span></div>',
@@ -2036,6 +2453,26 @@
         document.body.appendChild(overlay);
 
         overlay.querySelector('#h1dl-mode').value = cfg.mode;
+        var backend = overlay.querySelector('#h1dl-native');
+        backend.value = cfg.browserOnly ? 'only' : cfg.preferNative ? 'auto' : 'chunks';
+        function describeBackend() {
+            var status = overlay.querySelector('#h1dl-backend-status');
+            var issue = nativeIssue();
+            if (backend.value === 'chunks') {
+                status.textContent = '在左下角查看进度。刷新或切换视频后，脚本会从上次保存的位置继续下载。';
+            } else if (issue) {
+                status.textContent = (backend.value === 'only' ? '浏览器下载暂不可用，任务会暂停。' : '目前由脚本下载。') + issue;
+            } else if (backend.value === 'only') {
+                status.textContent = '浏览器会从头下载，切换视频也不会中断。按 Ctrl+J 查看进度。';
+            } else {
+                status.textContent = '新任务优先用浏览器下载，之前用脚本没下完的会接着下。';
+            }
+            if (backend.value !== 'chunks') {
+                status.append(document.createElement('br'), 'IDM 等扩展可能把视频标题改成数字编号。想按重命名规则保存，可选「脚本续传」或暂时停用冲突的扩展。');
+            }
+        }
+        backend.addEventListener('change', describeBackend);
+        describeBackend();
         overlay.querySelector('#h1dl-rpc').value = cfg.aria2Rpc;
         overlay.querySelector('#h1dl-secret').value = cfg.aria2Secret;
         overlay.querySelector('#h1dl-dir').value = cfg.aria2Dir;
@@ -2140,6 +2577,8 @@
 
         overlay.querySelector('#h1dl-save').addEventListener('click', function () {
             cfg.mode = overlay.querySelector('#h1dl-mode').value;
+            cfg.preferNative = backend.value !== 'chunks';
+            cfg.browserOnly = backend.value === 'only';
             cfg.aria2Rpc = overlay.querySelector('#h1dl-rpc').value.trim() || DEFAULT_CONFIG.aria2Rpc;
             cfg.aria2Secret = overlay.querySelector('#h1dl-secret').value.trim();
             cfg.aria2Dir = overlay.querySelector('#h1dl-dir').value.trim();
@@ -2161,7 +2600,7 @@
             saveCfg();
             refreshModeBadges();
             closeDialog();
-            toast('设置已保存');
+            toast('设置已保存：' + modeBadgeText() + (queueRunning ? '，新设置从下一项生效' : ''));
         });
     }
 
@@ -2567,6 +3006,7 @@
         // 解析本页视频信息（直接用 DOM，无需二次请求）
         var info = {
             url: location.href,
+            id: (location.href.match(/[?&]v=(\d+)/) || [])[1] || '',
             title: titleEl.textContent.trim(),
             author: '',
             date: '',
@@ -2640,8 +3080,9 @@
 
         if (qualities.length) {
             panel.querySelector('#h1dl-wp-dl').addEventListener('click', function () {
-                queueStopFlag = false;
                 var q = panel.querySelector('#h1dl-wp-q').value;
+                if (cfg.mode === 'browser') return enqueueWatch(info, q);
+                queueStopFlag = false;
                 var backup = cfg.quality;
                 cfg.quality = q;   // 临时覆盖画质（downloadOne 内同步完成取源）
                 downloadOne(info, null);
@@ -2781,10 +3222,11 @@
     function downloadWatchSeries(series) {
         if (!series) { toast('当前页未检测到系列清单'); return; }
         if (series.type === 'playlist' && series.base) {
+            if (!canStartCollection()) return;
             unloading = false;
             queueStopFlag = false;
             acquireQueueLock(true);
-            saveQueue({
+            replaceQueue({
                 phase: 'collectList',
                 qid: 'l' + Date.now() + '-' + Math.floor(Math.random() * 1e6),
                 base: series.base,
@@ -2805,6 +3247,7 @@
 
     // 从当前页提取作者或制作公司并批量下载其全部视频
     function downloadCurrentAuthor() {
+        if (!canStartCollection()) return;
         var userUrl = '';
         var label = '作者';
         var artistName = '';
@@ -2825,7 +3268,7 @@
         unloading = false;
         queueStopFlag = false;
         acquireQueueLock(true);
-        saveQueue({
+        replaceQueue({
             phase: 'collect',
             qid: 'c' + Date.now() + '-' + Math.floor(Math.random() * 1e6),  // 队列唯一标识：旧收集链检测到队列被替换即中止
             userUrl: userUrl,
@@ -2845,7 +3288,7 @@
         var q = loadQueue();
         if (!q || q.phase !== 'collect') return;
         var label = q.label || '作者';
-        if (q.stopped) { clearQueue(); log('已取消' + label + '列表收集', true); return; }
+        if (q.stopped) return;
         // 同队列已在收集 → 跳过；若 running 是别的 qid，说明队列已被新收集替换，
         // 旧链会在 step() 的 qid 检测处自行中止，这里照常启动新链
         if (collectRunning === q.qid) return;
@@ -2858,18 +3301,24 @@
             var cur = loadQueue();
             if (!cur) { releaseQueueLock(); return; }                      // 队列已被清除
             if (cur.qid !== q.qid) return;         // 队列已被新收集/新任务替换：本链失效，静默退出，不碰新队列
-            if (queueStopFlag) { clearQueue(); log('已取消' + label + '列表收集', true); return; }
+            if (!isQueueLockOwner()) return;
+            if (queueStopFlag || cur.stopped) {
+                releaseQueueLock();
+                log('列表收集已暂停，进度已保留，可通过菜单「继续批量任务」恢复');
+                return;
+            }
             if (!items.length) { clearQueue(); toast('未找到' + label + '的公开视频'); return; }
             if (!confirm(label + '共 ' + items.length + ' 个视频，全部加入下载队列？')) {
                 clearQueue();
                 return;
             }
-            startBatch(items);
+            startBatch(items, q.qid);
         }).catch(function (e) {
             if (collectRunning === q.qid) collectRunning = '';
             stopLockHeartbeat();
-            if (unloading || (e && e.aborted)) return;
+            if (unloading) return;
             releaseQueueLock();
+            if (e && e.aborted) return;
             log('✗ 获取' + label + '视频失败: ' + e.message + '（进度已保留，刷新或打开任意页面会自动重试）', true);
             toast('获取' + label + '视频失败，稍后自动重试');
         });
@@ -3087,6 +3536,7 @@
 
     // 收集当前系列（playlist）全部视频：自动翻页（?page=N），去重后入队
     function downloadCurrentPlaylist() {
+        if (!canStartCollection()) return;
         var lm = location.pathname.match(/\/playlist(?:\?|$)/) ? location.href : '';
         var listId = (location.href.match(/[?&]list=(\d+)/) || [])[1] || '';
         if (!listId) { toast('未识别到系列 ID'); return; }
@@ -3095,7 +3545,7 @@
         unloading = false;
         queueStopFlag = false;
         acquireQueueLock(true);
-        saveQueue({ phase: 'collectList', qid: 'l' + Date.now() + '-' + Math.floor(Math.random() * 1e6), base: base, page: 1, seen: {}, items: [] });
+        replaceQueue({ phase: 'collectList', qid: 'l' + Date.now() + '-' + Math.floor(Math.random() * 1e6), base: base, page: 1, seen: {}, items: [] });
         continueListCollect();
     }
 
@@ -3104,7 +3554,7 @@
         if (unloading) return;
         var q = loadQueue();
         if (!q || q.phase !== 'collectList') return;
-        if (q.stopped) { clearQueue(); log('已取消系列列表收集', true); return; }
+        if (q.stopped) return;
         if (collectRunning === q.qid) return;   // 同队列已在收集 → 跳过（新队列会由旧链 qid 检测放行）
         if (!acquireQueueLock(false)) return;
         var qid = q.qid;
@@ -3114,11 +3564,11 @@
         toast('正在获取系列视频列表…');
         function step() {
             var cur = loadQueue();
-            if (unloading || queueStopFlag || !cur || cur.qid !== qid) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
+            if (unloading || queueStopFlag || !cur || cur.stopped || cur.qid !== qid || !isQueueLockOwner()) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.base + '&page=' + q.page;
             return gmFetchWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
-                if (unloading || queueStopFlag || !cur2 || cur2.qid !== qid) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
+                if (unloading || queueStopFlag || !cur2 || cur2.stopped || cur2.qid !== qid || !isQueueLockOwner()) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
                 var videos = collectPageVideos(doc);
                 var fresh = 0;
@@ -3134,8 +3584,7 @@
                 q.page++;
                 saveQueue(q);   // 先推进页码再落盘，防止刷新后重复抓同一页误判 fresh===0
                 refreshQueueLock();
-                var next = step();
-                return cfg.throttle ? delay(cfg.throttleSec * 1000).then(function () { return next; }) : next;
+                return nextCollectionPage(step);
             });
         }
         step().then(function (items) {
@@ -3144,15 +3593,21 @@
             var cur = loadQueue();
             if (!cur) { releaseQueueLock(); return; }                      // 队列已被清除
             if (cur.qid !== qid) return;           // 队列已被新收集/新任务替换：本链失效，静默退出，不碰新队列
-            if (queueStopFlag) { clearQueue(); log('已取消系列列表收集', true); return; }
+            if (!isQueueLockOwner()) return;
+            if (queueStopFlag || cur.stopped) {
+                releaseQueueLock();
+                log('列表收集已暂停，进度已保留，可通过菜单「继续批量任务」恢复');
+                return;
+            }
             if (!items.length) { clearQueue(); toast('该系列没有可下载的视频'); return; }
             if (!confirm('该系列共 ' + items.length + ' 个视频，全部加入下载队列？')) { clearQueue(); return; }
-            startBatch(items);
+            startBatch(items, qid);
         }).catch(function (e) {
             if (collectRunning === qid) collectRunning = '';
             stopLockHeartbeat();
-            if (unloading || (e && e.aborted)) return;
+            if (unloading) return;
             releaseQueueLock();
+            if (e && e.aborted) return;
             log('✗ 获取系列视频失败: ' + e.message + '（进度已保留，稍后自动重试）', true);
             toast('获取系列视频失败，稍后自动重试');
         });
@@ -3214,8 +3669,10 @@
             '.h1dl-btn-pill:hover{background:rgba(217,59,88,.24);color:#fff;border-color:var(--h1-accent);}',
 
             /* 日志面板（贴近底部轻悬浮） */
-            '#h1dl-log{position:fixed;left:16px;bottom:6px;z-index:99998;width:500px;max-width:calc(100vw - 32px);max-height:330px;background:var(--h1-bg);border:1px solid var(--h1-border);border-radius:10px;overflow:hidden;font-size:12px;font-family:var(--h1-font);box-shadow:0 6px 24px rgba(0,0,0,.55);backdrop-filter:blur(12px);}',
-            '#h1dl-log .h1dl-log-head{padding:8px 12px;color:#f38ba0;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;background:rgba(255,255,255,.035);border-bottom:1px solid rgba(255,255,255,.07);}',
+            '#h1dl-log{position:fixed;left:16px;bottom:6px;z-index:99998;box-sizing:border-box;width:max-content;min-width:500px;max-width:calc(100vw - 32px);max-height:330px;background:var(--h1-bg);border:1px solid var(--h1-border);border-radius:10px;overflow:hidden;font-size:12px;font-family:var(--h1-font);box-shadow:0 6px 24px rgba(0,0,0,.55);backdrop-filter:blur(12px);}',
+            '#h1dl-log .h1dl-log-head{padding:8px 12px;color:#f38ba0;font-weight:700;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:nowrap;white-space:nowrap;overflow-x:auto;scrollbar-width:thin;background:rgba(255,255,255,.035);border-bottom:1px solid rgba(255,255,255,.07);}',
+            '#h1dl-log .h1dl-log-head>span{flex:none;white-space:nowrap;}',
+            '#h1dl-log .h1dl-log-actions{display:inline-flex;align-items:center;gap:9px;}',
             '#h1dl-log .h1dl-log-head b.h1dl-stat-ok{color:#4ade80;}',
             '#h1dl-log .h1dl-log-head b.h1dl-stat-err{color:#f87171;}',
             '#h1dl-log .h1dl-log-clear,#h1dl-log .h1dl-log-toggle{cursor:pointer;color:var(--h1-muted);font-weight:500;transition:color .15s;}',
@@ -3223,10 +3680,10 @@
             '#h1dl-log .h1dl-log-stop:hover{color:#fdba74;}',
             '#h1dl-log .h1dl-log-clearq{cursor:pointer;color:#fbbf24;font-weight:500;}',
             '#h1dl-log .h1dl-log-clearq:hover{color:#fde68a;}',
-            '#h1dl-log .h1dl-log-zip{cursor:pointer;color:#4ade80;font-weight:500;}',
+            '#h1dl-log .h1dl-log-resume,#h1dl-log .h1dl-log-zip{cursor:pointer;color:#4ade80;font-weight:500;}',
             '#h1dl-log .h1dl-log-zip:hover{color:#86efac;}',
             '#h1dl-log .h1dl-log-clear:hover,#h1dl-log .h1dl-log-toggle:hover{color:#fff;}',
-            '#h1dl-log .h1dl-log-body{max-height:260px;overflow-y:auto;padding:8px 12px;color:#a8a8b2;line-height:1.65;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;}',
+            '#h1dl-log .h1dl-log-body{contain:inline-size;max-height:260px;overflow-y:auto;padding:8px 12px;color:#a8a8b2;line-height:1.65;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px;}',
             '#h1dl-log .h1dl-log-line{word-break:break-all;}',
             '#h1dl-log .h1dl-log-line.h1dl-prog{color:#fcd34d;font-weight:600;}',
             '#h1dl-log .h1dl-log-line.h1dl-ok{color:#4ade80;font-weight:600;}',
@@ -3287,12 +3744,20 @@
             '#h1dl-settings .h1dl-btn-main,#h1dl-settings .h1dl-btn-ghost{--h1-btn-h:34px;--h1-btn-r:8px;}',
 
             /* 手机端 / 窄屏兼容优化 */
+            '@media (max-width:700px){',
+            '  #h1dl-log .h1dl-queue-label{display:none;}',
+            '}',
+            '@media (min-width:601px) and (max-width:700px){',
+            '  #h1dl-log .h1dl-log-head{padding:8px 6px;gap:8px;font-size:11.5px;letter-spacing:-.35px;}',
+            '  #h1dl-log .h1dl-log-actions{gap:6px;}',
+            '}',
             '@media (max-width:600px){',
             '  #h1dl-rail .h1dl-rail-handle{width:32px;min-height:112px;padding:10px 0;}',
             '  #h1dl-rail .h1dl-rail-handle .h1dl-ch{font-size:13px;}',
             '  #h1dl-rail .h1dl-rail-panel{right:38px;width:176px;max-width:calc(100vw - 52px);padding:10px;}',
-            '  #h1dl-log{left:8px;right:8px;bottom:4px;width:auto;max-width:none;}',
-            '  #h1dl-log .h1dl-log-head{font-size:11.5px;padding:7px 10px;}',
+            '  #h1dl-log{left:8px;right:8px;bottom:4px;width:auto;min-width:0;max-width:none;}',
+            '  #h1dl-log .h1dl-log-head{font-size:11.5px;padding:7px 10px;gap:8px;}',
+            '  #h1dl-log .h1dl-log-actions{gap:7px;}',
             '  #h1dl-settings{padding:8px;}',
             '  #h1dl-settings .h1dl-grid-2{grid-template-columns:1fr;}',
             '  #h1dl-settings .h1dl-foot-tip{display:none;}',
@@ -3317,6 +3782,7 @@
         ensureLogPanel();
         logPanel.classList.add('h1dl-collapsed');
         logPanel.querySelector('.h1dl-log-toggle').textContent = '展开';
+        restoreLog();
 
         GM_registerMenuCommand('打开设置', openSettings);
         GM_registerMenuCommand('下载当前作者全部视频', function () {
@@ -3327,24 +3793,38 @@
         GM_registerMenuCommand('停止批量任务（保留进度）', stopQueue);
         GM_registerMenuCommand('清空批量队列（删除全部进度）', clearQueueTask);
 
+        // 其他标签页按下停止时，正在传输的分片也要中止。浏览器已接管的文件仍由浏览器管理。
+        if (typeof GM_addValueChangeListener === 'function') {
+            GM_addValueChangeListener(QUEUE_KEY, function (name, previous, value, remote) {
+                if (!remote || !queueRunning || !isQueueLockOwner()) return;
+                var current = loadQueue();
+                if (!current || current.stopped) {
+                    queueStopFlag = true;
+                    abortBrowserDownload();
+                }
+            });
+        }
+
         // 页面跳转/刷新保护：卸载前标记 unloading、立即释放跨标签锁并中止在途请求，
         // 避免在途请求被浏览器取消时触发 onerror/onabort 被误记为失败并写死进队列。
         window.addEventListener('beforeunload', function () {
             unloading = true;
-            releaseQueueLock();
             clearTimeout(unloadResetTimer);
-            unloadResetTimer = setTimeout(function () { unloading = false; }, 5000);
+            unloadResetTimer = setTimeout(function () { unloading = false; autoResume(); }, 5000);
         });
         window.addEventListener('pagehide', function () {
             clearTimeout(unloadResetTimer);
             unloading = true;
             releaseQueueLock();
             abortAllXhrs();
+            clearTimeout(lockRetry);
         });
         window.addEventListener('pageshow', function (e) {
             clearTimeout(unloadResetTimer);
             unloading = false;
             if (e && e.persisted) {
+                queueRunning = false;
+                collectRunning = '';
                 syncCompletedCheckboxes();
                 setTimeout(autoResume, 300);
             }
@@ -3368,6 +3848,7 @@
         setTimeout(autoResume, 600);
 
         function injectAll() {
+            ensureLogPanel();
             if (!isWatchPage()) {
                 injectCheckboxes();
                 injectToolbar();

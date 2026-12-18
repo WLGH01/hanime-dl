@@ -6,7 +6,7 @@ const fs = require('fs');
 const path = require('path');
 
 const SRC = fs.readFileSync(process.env.SRC_FILE || path.join(__dirname, '..', 'hanime1-batch-downloader.user.js'), 'utf8');
-const start = SRC.indexOf('function downloadOne(info, index) {');
+const start = SRC.indexOf('function downloadOne(info, index, batch) {');
 const end = SRC.indexOf('// 抓取单个视频信息并推送下载');
 if (start < 0 || end < 0) throw new Error('downloadOne 抽取失败');
 const fnCode = SRC.slice(start, end);
@@ -14,12 +14,11 @@ const fnCode = SRC.slice(start, end);
 function makeRunner(opts) {
     const calls = { export: 0, collect: 0, log: [], toast: [] };
     const cfg = { mode: 'aria2', exportMeta: !!opts.exportMeta, mediaCenter: false, aria2Secret: '' };
-    const metaCollector = { count: () => opts.collected || 0 };
 
     const factory = new Function(
         'cfg', 'log', 'statPushed', 'statFailed', 'toast', 'pickSource', 'buildFileTarget',
         'flattenTarget', 'buildAria2Options', 'aria2Rpc', 'collectMetaForZip', 'exportMetaZip',
-        'downloadAndPushToMediaCenter', 'browserDownload', 'metaCollector',
+        'downloadAndPushToMediaCenter', 'browserDownload',
         fnCode + '\nreturn downloadOne;'
     );
     const downloadOne = factory(
@@ -33,11 +32,10 @@ function makeRunner(opts) {
         (t) => t,
         () => ({}),
         () => Promise.resolve('gid'),
-        () => { calls.collect++; return Promise.resolve(); },
+        () => { calls.collect++; return Promise.resolve(Array(opts.collected || 0)); },
         () => { calls.export++; return Promise.resolve(true); },
         () => Promise.resolve({ id: 1 }),
-        () => Promise.resolve({ ok: true, size: 1 }),
-        metaCollector
+        () => Promise.resolve({ ok: true, size: 1 })
     );
     return { downloadOne, calls };
 }

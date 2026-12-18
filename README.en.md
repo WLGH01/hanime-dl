@@ -2,7 +2,7 @@
 
 ## [中文](./README.md) | English
 
-> A Tampermonkey userscript for batch downloading videos from [hanime1.me](https://hanime1.me/) (v1.5.0). Supports aria2 RPC, full author/series download, custom rename rules, cross-page resume, Kodi/Emby/Jellyfin/Plex-compatible NFO metadata export; browser mode uses native browser downloads (page-attributed, live progress, correct filenames); experimental: auto-register downloaded videos (local path + metadata) to a self-hosted MediaCenter after aria2 finishes.
+> A Tampermonkey userscript for batch downloading videos from [hanime1.me](https://hanime1.me/) (v1.5.4). Supports aria2 RPC, full author/series download, custom rename rules, cross-page resume, Kodi/Emby/Jellyfin/Plex-compatible NFO metadata export; browser mode supports direct handoff and resumable chunks; experimental: auto-register downloaded videos (local path + metadata) to a self-hosted MediaCenter after aria2 finishes.
 
 **📦 One-click install:** [Install on Greasy Fork](https://greasyfork.org/zh-CN/scripts/592408-hanime1-me-%E6%89%B9%E9%87%8F%E4%B8%8B%E8%BD%BD%E5%B7%A5%E5%85%B7-batch-downloader)
 
@@ -20,9 +20,9 @@
 | Download current author | Auto-paginates the author's full uploads (not limited to the 60-item sidebar) |
 | Series download | Download an entire series from hentai/short-anime playlist pages |
 | aria2 RPC | Multi-connection, resume, secret auth, http/socks proxy, connection test |
-| Native browser download | No aria2 needed: the script fetches the video and hands it to a **native browser download**; the download entry is attributed to the page (no longer "downloaded by extension"), the log panel shows live percentage progress, and filenames follow your rename rule (CJK text no longer garbled) |
+| Browser download | Uses the browser download manager when available. Existing partial downloads resume from local chunks. |
 | Rename rules | Placeholders; `/` or `\` auto-creates sub-directories (aria2 mode only — browser mode produces a single-level filename) |
-| Cross-page resume | Progress persisted in real time; navigation doesn't interrupt |
+| Cross-page resume | Single and batch browser downloads use a persistent queue that resumes on site navigation |
 | Metadata export | Kodi-compatible NFO + vertical poster + horizontal banner, bundled as zip |
 | Push throttling | Serial push with interval to avoid rate limiting |
 | MediaCenter registration (experimental) | After aria2 downloads to a server path, automatically register the video (local path + full metadata) to your MediaCenter |
@@ -49,7 +49,7 @@ The script injects the following UI elements on different pages:
 | ② | **Checkbox** | Top-left of each video cover | Semi-transparent rounded square; click to check, highlights pink when checked |
 | ③ | **Video page panel** | Video page, below the player | Horizontal row: quality dropdown + "⬇ Download current video" + "👤 Download current author" + "⚙ Settings" |
 | ④ | **Batch buttons** | Top of author / series pages | Primary "⬇ Download all / entire series" + secondary "Download this page" + "⚙ Settings" |
-| ⑤ | **Log panel** | Bottom-left (during batch tasks) | Header shows `queue N/M · pushed N · failed N`; green = success, red = failure, grey = progress; includes "Stop / Clear queue / Export zip / Clear log / Collapse" |
+| ⑤ | **Log panel** | Bottom-left (during batch tasks) | Header shows `queue N/M · pushed N · failed N`; green = success, red = failure, grey = progress; includes "Stop / Resume / Clear queue / Export zip / Clear log / Collapse" |
 | ⑥ | **Settings dialog** | Opened by any "⚙ Settings" | Centered modal with download mode, aria2 RPC URL/secret, save dir, proxy, quality, rename rule, push throttling, metadata export (see below) |
 
 > Color scheme: primary buttons/highlights are pink (`#e04a6f`), success logs are green, failure logs are red — coordinated with the site's dark theme.
@@ -79,7 +79,7 @@ The script injects the following UI elements on different pages:
 
 | Setting | Description |
 |---|---|
-| Download mode | `aria2 RPC` (recommended) or `browser` (single-thread). When browser mode is selected, the aria2 RPC URL/secret, save dir, proxy, and test button are hidden automatically; the rename rule stays editable (default `{title} [{quality}]`, no sub-directories), together with a note about browser-mode limits |
+| Download mode | `aria2 RPC` (recommended) or `browser`. When browser mode is selected, the aria2 RPC URL/secret, save dir, proxy, and test button are hidden automatically; the rename rule stays editable (default `{title} [{quality}]`, no sub-directories), together with a note about browser-mode limits |
 | aria2 RPC URL | Default `http://127.0.0.1:6800/jsonrpc` |
 | RPC secret | Must match aria2's `--rpc-secret` (leave empty if none) |
 | Save dir | aria2 download root (empty = aria2 default) |
@@ -217,8 +217,10 @@ The script has been reviewed and has **no high-risk vulnerabilities**. Key safet
 
 - **aria2 connection failed**: ensure aria2c is running and the URL/secret are correct (default port 6800)
 - **No sub-directory**: `/` and `\` in the template both create directories (equivalent, joined in the save-dir style); browser mode cannot create directories and flattens them to "directory - filename" — use aria2 if you need a directory tree
-- **Browser download prompt / garbled names**: since v1.4.4 the script no longer uses the extension download API — it fetches the stream and lets the browser save it natively, so the download entry is page-attributed (no more "downloaded by extension"), the log panel shows live percentage progress, and filenames follow your rename rule (CJK text no longer garbled)
-- **Large files in browser mode**: the whole video is held in memory before being handed to the browser; for very large files (>1GB) prefer aria2 to avoid high memory use
+- **Browser handoff** requires [Tampermonkey Browser API mode and download permission](https://www.tampermonkey.net/faq.php?q=Q302). Browser-only mode starts from the original URL, ignores existing chunks and pauses the queue if handoff fails. Stop active chunk transfers before switching and resuming. Manage accepted downloads in the browser (Ctrl+J in Chrome). While the page stays open, the queue waits for completion and retries an explicit network interruption once after two seconds. After navigation, accepted transfers with unknown results are listed separately and are not resubmitted. If navigation interrupted confirmation, check the browser before using Resume. The browser may change filenames.
+- **Chunk mode** can be selected explicitly. Automatic mode uses chunks when handoff is unavailable or partial data exists. On same-origin navigation the script refreshes the URL and resumes at the last saved chunk using the selected quality. This requires IndexedDB and Range support. Only chunks keyed by video ID and quality are reused. Older filename-only caches are ignored. The last 30 normal and success log lines are stored locally and cleared on the next load after 30 minutes of inactivity.
+- **Existing queue** — New selections in the same mode are deduplicated and appended without resuming paused tasks. Finish the current queue before collecting another author or series. Clearing the queue discards progress and pending metadata.
+- **Large files in chunk mode**: the whole video is held in memory before being handed to the browser; for very large files (>1GB) prefer aria2 to avoid high memory use
 - **Pushes stopped after navigating**: the queue auto-resumes across pages; if manually stopped, resume via the Tampermonkey menu
 - **Batch download fails with ✗ "failed to fetch info / failed to fetch author videos", but "Download current video" works**: the site's bot protection (Cloudflare) is blocking the extra page fetches the script needs for batch mode — it is not an aria2 or network-config problem, since single-video download only reads the current page. Since v1.4.7 the error message states this directly ("Cloudflare bot protection: IP flagged"). Fix: switch network/VPN node, enable push throttling (5–10s), retry later
 - **Worried about rate limiting**: enable push throttling with a 5–10s interval

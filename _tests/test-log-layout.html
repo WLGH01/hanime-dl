@@ -1,0 +1,50 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Log header layout regression</title>
+<pre id="results"></pre>
+<script>
+// Each frame loads the actual userscript at a different viewport width.
+const report = document.getElementById('results');
+let finished = 0;
+const widths = [320, 390, 600, 601, 768, 1366];
+for (const width of widths) {
+    const frame = document.createElement('iframe');
+    frame.width = width;
+    frame.height = 160;
+    frame.onload = () => {
+        const doc = frame.contentDocument;
+        const panel = doc.getElementById('h1dl-log');
+        const header = panel.querySelector('.h1dl-log-head');
+        const stats = doc.getElementById('h1dl-stat');
+        const body = panel.querySelector('.h1dl-log-body');
+        let pass = true;
+        for (const count of [0, 9, 999, 123456]) {
+            stats.innerHTML = (count ? '队列 <b>' + count + '/' + count + '</b> · ' : '') +
+                '已推送 <b>' + count + '</b> · 失败 <b>' + count + '</b>';
+            for (const collapsed of [true, false]) {
+                panel.classList.toggle('h1dl-collapsed', collapsed);
+                const before = panel.offsetWidth;
+                body.textContent = 'long-filename'.repeat(100);
+                const [summary, actions] = header.children;
+                const last = actions.lastElementChild;
+                header.scrollLeft = header.scrollWidth;
+                const fits = summary.offsetTop === actions.offsetTop &&
+                    actions.offsetHeight === summary.offsetHeight &&
+                    panel.offsetWidth === before && panel.getBoundingClientRect().right <= width &&
+                    last.getBoundingClientRect().right <= header.getBoundingClientRect().right + 1 &&
+                    (width <= 600 || header.scrollWidth === header.clientWidth);
+                if (!fits) report.textContent += 'FAIL detail ' + [width, count, collapsed, before,
+                    panel.offsetWidth, header.scrollWidth, header.clientWidth, summary.offsetHeight, actions.offsetHeight].join('/') + '\n';
+                pass &&= fits;
+                body.textContent = '';
+            }
+        }
+        report.textContent += (pass ? 'PASS ' : 'FAIL ') + width + 'px\n';
+        if (++finished === widths.length) report.textContent += 'DONE';
+    };
+    frame.srcdoc = `<!doctype html><meta charset="utf-8"><body>
+        <script>window.GM_getValue=()=>null;window.GM_setValue=window.GM_deleteValue=window.GM_registerMenuCommand=()=>{};<\/script>
+        <script src="../hanime1-batch-downloader.user.js"><\/script>`;
+    document.body.appendChild(frame);
+}
+</script>
