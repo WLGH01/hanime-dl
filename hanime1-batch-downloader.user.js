@@ -3,7 +3,7 @@
 // @name:en      hanime1.me Batch Downloader
 // @name:zh-CN   hanime1.me 批量下载工具
 // @namespace    hanime1-batch-dl
-// @version      1.5.4
+// @version      1.5.7
 // @description  视频批量下载：本页批量勾选/全选、当前作者全部下载、系列(playlist)全部下载、下载当前视频；支持 aria2 RPC（http/socks 代理）、重命名规则按 / 自动建子目录、推送限速、右侧贴边工具栏；任务队列跨页续传；批量完成后自动打包导出 Emby 元数据 zip（NFO+封面+横幅，按重命名目录结构）；实验性：推送到 MediaCenter API（直链+元数据）
 // @description:en  Batch download videos from hanime1.me: batch check/select-all, download current author's full uploads, download entire series, download current video; aria2 RPC (http/socks proxy), rename rules with sub-directories, push throttling, cross-page resume, Emby NFO metadata zip export; experimental: push download links + metadata to MediaCenter API
 // @author       WorkBuddy
@@ -191,35 +191,49 @@
     }
 
     /* ================================================================
-     *  网络请求（GM_xmlhttpRequest 包装）
+     *  站内页面请求与错误诊断
      *
-     *  注意：站点（Cloudflare）是按「每个请求的特征 + 出口 IP」逐次判定的，
-     *  不是「这个 URL 能不能访问」。实测同一页面：浏览器 UA → 200，
-     *  空 UA / curl UA → 403「Sorry, you have been blocked」。
-     *  批量下载要用 GM 身份额外抓 HTML，所以会出现「单集能下、批量全红」；
-     *  单集下载不抓页面（标题/视频源直接取 DOM），自然不受影响。
-     *  这里区分「被风控拦截」和「真·网络故障」，让报错本身带上原因。
+     *  批量任务使用同源 fetch 获取列表和详情页，当前视频通常直接读取 DOM。
+     *  只根据实际响应提示原因。状态码和 CF-Ray 都不能单独证明 IP 被封。
      * ================================================================ */
 
-    // Cloudflare 拦截页 / JS 挑战页特征
-    function looksLikeCfBlock(status, body) {
-        var s = String(body || '').slice(0, 6000).toLowerCase();
-        if (s) {
-            return s.indexOf('attention required') > -1 ||
-                s.indexOf('cf-error-details') > -1 ||
-                s.indexOf('cf-browser-verification') > -1 ||
-                s.indexOf('_cf_chl_opt') > -1 ||
-                s.indexOf('just a moment') > -1 ||
-                s.indexOf('sorry, you have been blocked') > -1 ||
-                s.indexOf('cf-wrapper') > -1;
-        }
-        // 无响应体时按状态码保守判断
-        return status === 403 || status === 429 || status === 503;
+    // 页面和脚本分片共用诊断。只提取固定标记，不记录正文、Cookie 或签名链接。
+    function siteHttpError(status, body, headers) {
+        var sample = (body || '').slice(0, 6000);
+        var ok = status >= 200 && status < 400;
+        var challenge = /^cf-mitigated:[ \t]*challenge[ \t]*$/im.test(headers || '') ||
+            /_cf_chl_opt|cf-browser-verification|<title[^>]*>\s*just a moment\b/i.test(sample) ||
+            (!ok && /just a moment/i.test(sample));
+        var cfError = !ok && /cloudflare|cf-error-details|cf-wrapper/i.test(sample) &&
+            /(?:cf-error-code["']\s*>|error\s*(?:code)?\s*:?)\s*(100[678]|1106|1020)\b/i.exec(sample);
+        var denied = !!cfError || /sorry, you have been blocked|<title[^>]*>\s*attention required[^<]*cloudflare/i.test(sample) ||
+            (status === 403 && /cf-error-details|cf-wrapper|attention required/i.test(sample));
+        var hint;
+        if (challenge) hint = 'Cloudflare 要求验证，请在浏览器打开站点并完成验证后重试';
+        else if (status === 429) hint = '请求过于频繁，请暂停批量任务，稍后开启推送限速再试';
+        else if (cfError && cfError[1] === '1020') hint = 'Cloudflare 1020：站点防火墙拒绝访问，请联系站点管理员';
+        else if (cfError) hint = 'Cloudflare ' + cfError[1] + '：站点已封禁当前出口 IP，请联系站点管理员';
+        else if (denied) hint = 'Cloudflare 已拦截请求，请检查浏览器的网络出口或稍后重试';
+        else if (ok) return null;
+        else if (status === 401) hint = '需要身份验证，请检查站点登录状态';
+        else if (status === 403) hint = '访问被拒绝，请检查访问权限或稍后重试';
+        else if (status === 404) hint = '资源不存在或已移除';
+        else if (status === 503) hint = '服务暂时不可用，请稍后重试';
+        else if (status >= 500 && status < 600) hint = '服务器错误，请稍后重试';
+        else if (!status) hint = '未收到 HTTP 响应，请检查网络连接';
+
+        var msg = status ? 'HTTP ' + status + (hint ? '（' + hint + '）' : '') : hint;
+        var ray = /^cf-ray:[ \t]*([a-f0-9]{16,32}(?:-[a-z]{3})?)[ \t]*$/im.exec(headers || '');
+        if (ray) msg += ' · Ray ID ' + ray[1];
+        var err = new Error(msg);
+        err.status = status;
+        err.blocked = challenge || denied;
+        return err;
     }
 
     /* ================================================================
      *  页面卸载保护 & 活跃请求追踪（跨页续传防误判失败）
-     *  页面点击链接或刷新时，浏览器会中止在途 GM_xmlhttpRequest，
+     *  页面点击链接或刷新时，浏览器会中止在途 fetch 和 GM_xmlhttpRequest，
      *  触发 onabort/onerror；若此时把在途任务写入 done/fail 或清空队列，
      *  下个页面就无法续传。通过 unloading 标志 + pagehide 主动释放锁与中止请求，
      *  确保中断的任务保持未完成状态，下个页面自动无缝接续。
@@ -249,62 +263,57 @@
         });
     }
 
-    function gmFetch(url) {
-        return new Promise(function (resolve, reject) {
-            if (unloading) { reject(makeAbortError()); return; }
-            var handle = null;
-            handle = GM_xmlhttpRequest({
-                method: 'GET',
-                url: url,
-                headers: {
-                    'User-Agent': UA,
-                    'Referer': SITE + '/'
-                },
-                timeout: 30000,
-                onload: function (res) {
-                    untrackXhr(handle);
-                    if (unloading) { reject(makeAbortError()); return; }
-                    var body = res.responseText || '';
-                    var httpOk = res.status >= 200 && res.status < 400;
-                    var blocked = looksLikeCfBlock(res.status, body);
-                    if (httpOk && !blocked) { resolve(body); return; }
-                    var msg = 'HTTP ' + res.status;
-                    if (blocked) msg += '（站点风控：IP 异常，换网络或稍后重试）';
-                    var err = new Error(msg);
-                    err.status = res.status;
-                    err.blocked = blocked;
-                    err.url = url;
-                    reject(err);
-                },
-                onerror: function (e) {
-                    untrackXhr(handle);
-                    if (unloading) { reject(makeAbortError()); return; }
-                    var err = new Error('网络错误: ' + (e && e.error || url));
-                    err.transient = true;
-                    reject(err);
-                },
-                ontimeout: function () {
-                    untrackXhr(handle);
-                    if (unloading) { reject(makeAbortError()); return; }
-                    var err = new Error('超时: ' + url);
-                    err.transient = true;
-                    reject(err);
-                },
-                onabort: function () {
-                    untrackXhr(handle);
-                    reject(makeAbortError());
-                }
+    // Cookie、UA 和 Referer 交给浏览器管理。禁止跨源跳转，不向下载器复制登录信息。
+    async function fetchSitePage(url) {
+        if (unloading || queueStopFlag) throw makeAbortError();
+        var target = new URL(url, SITE);
+        if (target.origin !== SITE) throw new Error('页面与当前站点不同源，请在原站点重试');
+        var controller = new AbortController();
+        var timedOut = false;
+        trackXhr(controller);
+        var timer = setTimeout(function () {
+            timedOut = true;
+            controller.abort();
+        }, 30000);
+        var res, body;
+        try {
+            res = await fetch(target.href, {
+                mode: 'same-origin',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                signal: controller.signal
             });
-            trackXhr(handle);
-        });
+            body = await res.text();
+        } catch (e) {
+            if (unloading || queueStopFlag || (controller.signal.aborted && !timedOut)) throw makeAbortError();
+            var failure = new Error(timedOut ? '获取页面超时' : '页面请求失败，请检查网络连接或站点跳转');
+            failure.transient = true;
+            throw failure;
+        } finally {
+            clearTimeout(timer);
+            untrackXhr(controller);
+        }
+        if (unloading || queueStopFlag || controller.signal.aborted) throw makeAbortError();
+        var headers = 'cf-mitigated: ' + (res.headers.get('cf-mitigated') || '') +
+            '\ncf-ray: ' + (res.headers.get('cf-ray') || '');
+        var err = siteHttpError(res.status, body, headers);
+        if (err) {
+            if (res.status === 503 && !body) err.noRetry = true;
+            throw err;
+        }
+        if (res.redirected && /^\/login\/?$/.test(new URL(res.url).pathname)) {
+            throw new Error('站点跳转到登录页，请检查登录状态');
+        }
+        if (target.pathname === '/watch' && !body.trim()) throw new Error('HTTP ' + res.status + '（站点返回了空页面）');
+        return body;
     }
 
     // 临时网络抖动/5xx 自动重试（不重试页面跳转中断与 Cloudflare 风控拦截）
-    function gmFetchWithRetry(url, maxRetries) {
+    function fetchPageWithRetry(url, maxRetries) {
         var tries = maxRetries != null ? maxRetries : 2;
         function attempt(left) {
-            return gmFetch(url).catch(function (e) {
-                if (unloading || queueStopFlag || (e && (e.aborted || e.blocked))) throw e;
+            return fetchSitePage(url).catch(function (e) {
+                if (unloading || queueStopFlag || (e && (e.aborted || e.blocked || e.noRetry))) throw e;
                 var canRetry = left > 0 && (
                     (e && e.transient) ||
                     (e && e.status >= 500 && e.status < 600)
@@ -660,10 +669,36 @@
      *  页面解析
      * ================================================================ */
 
+    // 播放器初始化前地址在 data-src，初始化后通常移到 src。批量和当前页共用规则。
+    function readVideoSources(root, pageUrl) {
+        var sources = {};
+        var player = root.querySelector('video#player') || root.querySelector('video');
+        var nodes = (player || root).querySelectorAll('source[src], source[data-src]');
+        function add(node) {
+            // 有效的 src 优先；空值、占位地址或不支持的格式仍尝试 data-src。
+            for (var attr of ['src', 'data-src']) {
+                var raw = node.getAttribute(attr);
+                if (!raw || !raw.trim()) continue;
+                var url;
+                try { url = new URL(raw, pageUrl); } catch (e) { continue; }
+                if (!/^https?:$/.test(url.protocol) || !/\.mp4$/i.test(url.pathname)) continue;
+                var match = url.pathname.match(/-(\d{3,4})p\.mp4$/i) ||
+                    (node.getAttribute('size') || node.getAttribute('label') || '').match(/^(\d{3,4})p?$/i);
+                if (!match) continue;
+                var quality = match[1] + 'p';
+                if (!sources[quality]) sources[quality] = url.href;
+                return;
+            }
+        }
+        nodes.forEach(add);
+        if (player) add(player);
+        return sources;
+    }
+
     // 从 watch 页 HTML 解析视频信息
     // 返回: { id, title, author, date, plot, sources, url, cover, banner, tags, likePct }
     function parseWatchPage(html, pageUrl) {
-        var info = { url: pageUrl, sources: {}, tags: [], likePct: 0 };
+        var info = { url: pageUrl, tags: [], likePct: 0 };
 
         var idm = pageUrl.match(/[?&]v=(\d+)/);
         info.id = idm ? idm[1] : '';
@@ -709,15 +744,14 @@
         var lm = html.match(/thumb_up<\/i>\s*(\d{1,3})\s*%/);
         if (lm) info.likePct = parseInt(lm[1], 10);
 
-        // <source src="https://.../{id}-{quality}.mp4?secure=...">
-        var re = /<source\s+src="(https?:\/\/[^"]+?\.mp4[^"]*)"/g;
-        var m, seen = {};
-        while ((m = re.exec(html))) {
-            var url = m[1].replace(/&amp;/g, '&');
-            var qm = url.match(/-(\d{3,4})p\.mp4/);
-            if (!qm) continue;
-            var q = qm[1] + 'p';
-            if (!seen[q]) { seen[q] = 1; info.sources[q] = url; }
+        // template 不挂到当前页面，不执行脚本或加载播放器、图片等资源。
+        var template = document.createElement('template');
+        template.innerHTML = html;
+        info.sources = readVideoSources(template.content, pageUrl);
+        if (!Object.keys(info.sources).length) {
+            info.sourceIssue = template.content.querySelector('video, source[src], source[data-src]')
+                ? '未识别到带画质的 MP4 地址，请打开播放页检查可用画质'
+                : '返回的页面没有播放器，请打开播放页检查访问状态';
         }
         return info;
     }
@@ -852,7 +886,7 @@
             var cur = loadQueue();
             if (unloading || queueStopFlag || !cur || cur.stopped || cur.qid !== qid || !isQueueLockOwner()) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.userUrl + (q.userUrl.indexOf('?') > -1 ? '&' : '?') + 'page=' + q.page;
-            return gmFetchWithRetry(url).then(function (html) {
+            return fetchPageWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
                 if (unloading || queueStopFlag || !cur2 || cur2.stopped || cur2.qid !== qid || !isQueueLockOwner()) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
@@ -1058,7 +1092,8 @@
                 add(obj.error);
                 add(obj.message);
                 add(obj.reason);
-                add(obj.status);
+                var httpError = /^[45]\d\d$/.test(obj.status) && siteHttpError(Number(obj.status));
+                add(httpError ? httpError.message : obj.status);
                 add(obj.statusText);
             });
         }
@@ -1315,16 +1350,20 @@
     // GM 请求使用 arraybuffer。兼容返回 Blob 的实现，只检查响应开头，避免复制整个文件。
     async function videoResponseError(r, offset) {
         var data = r.data;
-        if (!data || !(data.byteLength || data.size)) return '视频响应为空';
-        if (/^content-type:\s*(?:text\/|application\/(?:[\w.-]+\+)?(?:json|xml)\b)/im.test(r.headers || '')) {
-            return '服务器返回了网页或错误信息';
+        var isVideoStatus = r.status === 200 || r.status === 206;
+        var isText = /^content-type:\s*(?:text\/|application\/(?:[\w.-]+\+)?(?:json|xml)\b)/im.test(r.headers || '');
+        var hasData = data && (data.byteLength || data.size);
+        var sample = '';
+        if (hasData && (!isVideoStatus || isText || !offset || r.status === 200)) {
+            var prefix = data instanceof Blob ? await data.slice(0, 6000).arrayBuffer() : data;
+            sample = new TextDecoder().decode(new Uint8Array(prefix, 0, Math.min(prefix.byteLength, 6000))).trimStart();
         }
-        if (r.status === 206 && offset) return '';
-        var prefix = data instanceof Blob ? await data.slice(0, 512).arrayBuffer() : data;
-        var bytes = new Uint8Array(prefix, 0, Math.min(prefix.byteLength, 512));
-        var sample = new TextDecoder().decode(bytes).trimStart();
-        return /^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<script\b|<\?xml|\{\s*")/i.test(sample)
-            ? '响应内容是网页或错误信息' : '';
+        var looksText = /^(?:<!doctype\s+html|<html\b|<head\b|<body\b|<script\b|<\?xml|\{\s*")/i.test(sample);
+        var err = siteHttpError(r.status, !isVideoStatus || isText || looksText ? sample : '', r.headers);
+        if (err) return err.message;
+        if (!isVideoStatus) return 'HTTP ' + r.status;
+        if (!hasData) return '视频响应为空';
+        return isText || looksText ? '服务器返回了网页或错误信息' : '';
     }
 
     // 浏览器直接下载（支持 HTTP Range + IndexedDB 分片断点续传，不支持 Range 时自动整包回退）
@@ -1444,7 +1483,7 @@
                 }
                 var end = total ? Math.min(offset + DL_CHUNK_SIZE - 1, total - 1) : (offset + DL_CHUNK_SIZE - 1);
                 return fetchChunk(offset, end, offset, total, resumed).then(async function (r) {
-                    if (r.status === 200 || r.status === 206) r.error = await videoResponseError(r, offset);
+                    if (!r.error && !r.aborted && r.status !== 416) r.error = await videoResponseError(r, offset);
                     if (r.aborted || stopped()) {
                         clearProgressLine();
                         return { ok: false, aborted: true, error: '已停止' };
@@ -1616,7 +1655,11 @@
     function downloadOne(info, index, batch) {
         var picked = pickSource(info, batch && batch.item.quality);
         if (!picked) {
-            log('✗ 未找到视频源: ' + info.title, true);
+            var available = Object.keys(info.sources);
+            var reason = available.length && batch && batch.item.quality
+                ? '指定画质 ' + batch.item.quality + ' 不可用，当前可选 ' + available.join('、')
+                : info.sourceIssue || '未找到视频源，请刷新播放页重试';
+            log('✗ ' + info.title + ' — ' + reason, true);
             statFailed();
             return Promise.resolve(false);
         }
@@ -1701,7 +1744,7 @@
     function processItem(item, idx, batch) {
         var initial = item.single && watchInfo.get(item.id);
         watchInfo.delete(item.id);
-        var source = initial ? Promise.resolve(initial) : gmFetchWithRetry(item.url).then(function (html) {
+        var source = initial ? Promise.resolve(initial) : fetchPageWithRetry(item.url).then(function (html) {
             return parseWatchPage(html, item.url);
         });
         return source.then(function (info) {
@@ -1923,7 +1966,7 @@
             (cfg.throttle ? '（限速: 任务间隔 ' + cfg.throttleSec + 's）' : '') + ' ====');
         if (cfg.mode === 'browser') {
             if (!cfg.browserOnly && cfg.preferNative && nativeIssue()) log('使用脚本分片下载。' + nativeIssue());
-            log('ℹ ' + modeBadgeText() +
+            if (!(cfg.browserOnly && nativeIssue())) log('ℹ ' + modeBadgeText() +
                 '，保存到浏览器默认下载目录，不支持子目录' +
                 (/[\/\\]/.test(cfg.renameTpl || '') ? '，模板里的目录会平铺成「目录 - 文件名」' : '') +
                 '；NFO/封面 zip 与视频同名同层');
@@ -2350,7 +2393,7 @@
             '    <div class="h1dl-dlg-brand">',
             '      <span class="h1dl-dlg-icon">⬇</span>',
             '      <div>',
-            '        <h3>hanime1 批量下载 <span class="h1dl-ver-pill">v1.5.4</span></h3>',
+            '        <h3>hanime1 批量下载 <span class="h1dl-ver-pill">v1.5.7</span></h3>',
             '        <div class="h1dl-dlg-sub">下载引擎 · 命名模板 · 元数据与跨页续传</div>',
             '      </div>',
             '    </div>',
@@ -3011,7 +3054,7 @@
             author: '',
             date: '',
             plot: '',
-            sources: {},
+            sources: readVideoSources(document, location.href),
             tags: [],
             likePct: 0
         };
@@ -3025,10 +3068,6 @@
         // 简介
         var plotEl = document.querySelector('.video-caption-text');
         if (plotEl) info.plot = plotEl.textContent.replace(/\s+/g, ' ').trim();
-        document.querySelectorAll('video source[src*=".mp4"]').forEach(function (s) {
-            var qm = s.src.match(/-(\d{3,4})p\.mp4/);
-            if (qm && !info.sources[qm[1] + 'p']) info.sources[qm[1] + 'p'] = s.src;
-        });
         // 横幅（横屏 banner）：og:image 用 {id}h.jpg（1024×576 高清横版）
         // 竖屏封面 image/cover/{id}.jpg 在视频页不存在，播放页单视频下载时无封面（仅横幅）
         var ogImg = document.querySelector('meta[property="og:image"]');
@@ -3320,7 +3359,7 @@
             releaseQueueLock();
             if (e && e.aborted) return;
             log('✗ 获取' + label + '视频失败: ' + e.message + '（进度已保留，刷新或打开任意页面会自动重试）', true);
-            toast('获取' + label + '视频失败，稍后自动重试');
+            toast('获取' + label + '视频失败：' + e.message);
         });
     }
 
@@ -3566,7 +3605,7 @@
             var cur = loadQueue();
             if (unloading || queueStopFlag || !cur || cur.stopped || cur.qid !== qid || !isQueueLockOwner()) return Promise.resolve([]);   // 用户停止/跳转/队列被替换：立即终止
             var url = q.base + '&page=' + q.page;
-            return gmFetchWithRetry(url).then(function (html) {
+            return fetchPageWithRetry(url).then(function (html) {
                 var cur2 = loadQueue();
                 if (unloading || queueStopFlag || !cur2 || cur2.stopped || cur2.qid !== qid || !isQueueLockOwner()) return [];   // 翻页间隙被停止/跳转/替换：丢弃本页
                 var doc = new DOMParser().parseFromString(html, 'text/html');
@@ -3608,8 +3647,8 @@
             if (unloading) return;
             releaseQueueLock();
             if (e && e.aborted) return;
-            log('✗ 获取系列视频失败: ' + e.message + '（进度已保留，稍后自动重试）', true);
-            toast('获取系列视频失败，稍后自动重试');
+            log('✗ 获取系列视频失败: ' + e.message + '（进度已保留，刷新或打开任意页面会自动重试）', true);
+            toast('获取系列视频失败：' + e.message);
         });
     }
 

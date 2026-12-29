@@ -3,7 +3,7 @@
 // 2. 跨页/刷新续传（beforeunload/pagehide 中止在途请求不误标失败、不清空队列，下页无损续传完成）
 // 3. 多标签页互斥锁（另一标签页不抢占/不重复下载，原标签页关闭后切回前台自动接力）
 // 4. 作者列表收集跨页续传（先推进 page 再落盘，刷新后从下一页继续而非重抓本页误判结束）
-// 5. gmFetchWithRetry 临时错误重试、风控 403 与页面卸载不重试
+// 5. fetchPageWithRetry 临时错误重试、风控 403 与页面卸载不重试
 'use strict';
 
 var fs = require('fs');
@@ -100,6 +100,26 @@ function createTab(sharedStore, opts) {
             closest: function () { return null; },
             contains: function () { return false; }
         };
+        if (tag === 'template') {
+            // 只模拟测试夹具中的媒体标签，真实 HTML 解析另由浏览器测试覆盖。
+            const media = () => (node.innerHTML.match(/<(?:video|source)\b[^>]*>/gi) || []).map(markup => {
+                const el = makeNode(markup.match(/^<(\w+)/)[1]);
+                for (const [,key,,value] of markup.matchAll(/([\w-]+)\s*=\s*(["'])(.*?)\2/g)) {
+                    el.setAttribute(key, value.replace(/&amp;/g, '&'));
+                }
+                el.querySelectorAll = findSources;
+                return el;
+            });
+            function findSources(selector) {
+                return media().filter(el => el.tagName === 'SOURCE' && ['src', 'data-src'].some(attr =>
+                    selector.includes('source[' + attr + ']') && el.getAttribute(attr) !== null));
+            }
+            node.content = {
+                querySelector: sel => media().find(el => el.tagName === 'VIDEO' &&
+                    (sel !== 'video#player' || el.getAttribute('id') === 'player')),
+                querySelectorAll: findSources
+            };
+        }
         return node;
     }
 
@@ -170,6 +190,31 @@ function createTab(sharedStore, opts) {
 
     var sandbox = {
         window: windowObj,
+        AbortController,
+        // 复用已有的 HTTP 响应夹具，独立验证 fetch 请求选项和页面卸载时的取消。
+        fetch: opts.fetch || function (url, options) {
+            return new Promise((resolve, reject) => {
+                const handle = xhrHandler({
+                    method: 'GET', url,
+                    onload(res) {
+                        const headers = new Headers();
+                        for (const line of (res.responseHeaders || '').split(/\r?\n/)) {
+                            const i = line.indexOf(':');
+                            if (i > 0) headers.append(line.slice(0, i), line.slice(i + 1));
+                        }
+                        resolve({
+                            status: res.status, headers,
+                            text: async () => res.responseText || ''
+                        });
+                    },
+                    onerror: reject, onabort: reject
+                });
+                options.signal.addEventListener('abort', () => {
+                    if (handle && handle.abort) handle.abort();
+                    reject(options.signal.reason);
+                });
+            });
+        },
         Blob, btoa, atob, TextEncoder, TextDecoder,
         URL: class extends URL {
             static createObjectURL(blob) {
@@ -246,7 +291,7 @@ function createTab(sharedStore, opts) {
 
     // 导出内部函数便于测试驱动
     var hook = '\n;window.__h1 = { startBatch: startBatch, enqueueWatch: enqueueWatch, getLog: function(){ return logBody.children.map(function(el){return el.textContent;}); }, autoResume: autoResume, stopQueue: stopQueue, resumeQueue: resumeQueue, exportCurrentMeta: exportCurrentMeta, loadQueue: loadQueue, saveQueue: saveQueue, ' +
-        'readQueueLock: readQueueLock, updateToolbarCount: updateToolbarCount, gmFetchWithRetry: gmFetchWithRetry, ' +
+        'readQueueLock: readQueueLock, updateToolbarCount: updateToolbarCount, fetchPageWithRetry: fetchPageWithRetry, ' +
         'downloadCurrentAuthor: downloadCurrentAuthor, continueAuthorCollect: continueAuthorCollect, ' +
         'detectWatchContext: detectWatchContext, downloadWatchSeries: downloadWatchSeries, ' +
         'aria2Push: aria2Push, browserDownload: browserDownload, dlCache: dlCache, ' +
@@ -526,7 +571,7 @@ function makeWatchHtml(id, title) {
     }
 
     // =========================================================================
-    // 场景 5：gmFetchWithRetry 临时网络错误自动重试，风控 403 不重试
+    // 场景 5：fetchPageWithRetry 临时网络错误自动重试，风控 403 不重试
     // =========================================================================
     {
         var store5 = {};
@@ -547,18 +592,123 @@ function makeWatchHtml(id, title) {
             }
         });
 
-        var body = await tab5.api.gmFetchWithRetry('https://hanime1.me/flaky', 2);
+        var body = await tab5.api.fetchPageWithRetry('https://hanime1.me/flaky', 2);
         assert.strictEqual(body, 'ok-body', '场景5: 临时网络错误应重试成功');
         assert.strictEqual(callsA, 2, '场景5: 临时错误应重试一次后成功');
 
         var cfErr = null;
         try {
-            await tab5.api.gmFetchWithRetry('https://hanime1.me/cf', 2);
+            await tab5.api.fetchPageWithRetry('https://hanime1.me/cf', 2);
         } catch (e) { cfErr = e; }
         assert.ok(cfErr && cfErr.blocked, '场景5: Cloudflare 拦截应识别为 blocked');
+        assert.match(cfErr.message, /Cloudflare 已拦截/);
         assert.strictEqual(callsB, 1, '场景5: Cloudflare 风控拦截不应盲目重试');
         console.log('PASS  场景5: 临时网络错误自动重试，风控拦截不重试');
     }
+
+    for (const [status, responseText, responseHeaders, hint] of [
+        [403, '', '', '访问被拒绝'],
+        [403, 'Forbidden', 'Server: cloudflare\r\nCF-Ray: 0123456789abcdef-LAX', '访问被拒绝'],
+        [403, '<div id="cf-error-details"><span class="cf-error-code">1006</span></div>', '', '封禁当前出口 IP'],
+        [403, 'Cloudflare Error 1020', '', '站点防火墙拒绝访问'],
+        [403, '<title>Just a moment...</title>', '', '要求验证'],
+        [200, '', 'Content-Type: text/html\r\nCF-Mitigated: challenge\r\n', '要求验证'],
+        [429, '', '', '请求过于频繁'],
+        [503, '', '', '服务暂时不可用'],
+        [401, '', '', '身份验证'],
+        [404, '', '', '资源不存在']
+    ]) {
+        const t = createTab({}, {xhrHandler(req) {
+            req.onload({status, responseText, responseHeaders});
+        }});
+        await assert.rejects(t.api.fetchPageWithRetry('https://hanime1.me/test', 0), err => {
+            assert(err.message.includes('HTTP ' + status) && err.message.includes(hint), err.message);
+            assert(!err.message.includes('IP 异常'));
+            if (responseHeaders.includes('CF-Ray')) assert(err.message.includes('0123456789abcdef-LAX'));
+            return true;
+        });
+    }
+    console.log('PASS  页面区分验证、拦截、权限、限流与服务错误');
+
+    for (const attr of ['src', 'data-src']) {
+        const requests = [], rpc = [];
+        const tab = createTab({}, {
+            async fetch(url, options) {
+                requests.push({url, options});
+                const id = new URL(url).searchParams.get('v');
+                const sizes = id === '410083' ? [1080,480,720,2160] : [1080,480,720];
+                const tags = sizes.map(size => {
+                    const link = attr + "='https://cdn/" + id + '-' + size + "p.mp4?secure=test&amp;expires=123'";
+                    const meta = 'type="video/mp4" size="' + size + '"';
+                    return '<source ' + (attr === 'data-src' ? link + ' ' + meta : meta + '\n ' + link) + '>';
+                });
+                return new Response('<video id="player">' + tags.join('') + '</video>');
+            },
+            xhrHandler(req) {
+                rpc.push(JSON.parse(req.data));
+                setTimeout(() => req.onload({status:200,responseText:'{"result":"gid"}'}), 1);
+            }
+        });
+        tab.api.startBatch(['410064','410083'].map(id=>({id,title:id,url:'https://hanime1.me/watch?v='+id})));
+        await wait(80);
+        assert.strictEqual(requests.length, 2);
+        for (const {options} of requests) {
+            assert.strictEqual(options.credentials, 'same-origin');
+            assert.strictEqual(options.mode, 'same-origin');
+            assert.strictEqual(options.cache, 'no-store');
+            assert(options.signal instanceof AbortSignal);
+        }
+        assert.deepStrictEqual(rpc.map(call => call.params[1][0]).sort(),
+            ['https://cdn/410064-1080p.mp4?secure=test&expires=123','https://cdn/410083-2160p.mp4?secure=test&expires=123']);
+        assert(rpc.every(call=>call.method === 'aria2.addUri' && !call.params[2].header.some(h=>/^cookie:/i.test(h))));
+        await assert.rejects(tab.api.fetchPageWithRetry('https://example.org/watch?v=123'), /不同源/);
+        assert.strictEqual(requests.length, 2);
+        console.log('PASS  原生同源 fetch 获取两条详情，选择 1080p 和 2160p 并保留签名参数', attr);
+    }
+    {
+        const urls = [];
+        const tab = createTab({}, {
+            async fetch() {
+                return new Response('<video id="player" data-src="/video-480p.mp4">' +
+                    '<source src="blob:placeholder" data-src="/lazy-720p.mp4">' +
+                    '<source src="/current-1080p.mp4" data-src="/old-1080p.mp4">' +
+                    '<source src="" data-src="/large.mp4" size="2160"></video>');
+            },
+            xhrHandler(req) {
+                urls.push(JSON.parse(req.data).params[1][0]);
+                setTimeout(() => req.onload({status:200,responseText:'{"result":"gid"}'}), 1);
+            }
+        });
+        tab.api.startBatch(['480p','720p','1080p','2160p'].map((quality, i) =>
+            ({id:String(i+1), title:quality, url:'https://hanime1.me/watch?v='+(i+1), quality})));
+        await wait(80);
+        assert.deepStrictEqual(urls.map(url => new URL(url).pathname).sort(),
+            ['/current-1080p.mp4','/large.mp4','/lazy-720p.mp4','/video-480p.mp4']);
+        console.log('PASS  video 与 source 的 data-src、占位 src 回退、有效 src 优先和指定画质');
+    }
+    {
+        const t = createTab({}, {fetch: async () => ({
+            status:200, redirected:true, url:'https://hanime1.me/login', headers:new Headers(), text:async()=>'<html></html>'
+        })});
+        await assert.rejects(t.api.fetchPageWithRetry('/watch?v=1'), /登录页/);
+        console.log('PASS  登录跳转显示明确错误');
+    }
+    for (const [html, quality, expected] of [
+        ['<html>unavailable</html>', undefined, '返回的页面没有播放器'],
+        ['<video><source src="https://cdn/list.m3u8"></video>', undefined, '未识别到带画质的 MP4'],
+        ['<video><source size="720" src="/clip.mp4"></video>', '1080p', '指定画质 1080p 不可用，当前可选 720p']
+    ]) {
+        let pushed = 0;
+        const t = createTab({}, {
+            fetch: async () => new Response(html),
+            xhrHandler() { pushed++; throw Error('不应提交下载'); }
+        });
+        t.api.startBatch([{id:'11', url:'https://hanime1.me/watch?v=11', title:'test', quality}]);
+        await wait(30);
+        assert(t.api.getLog().join('\n').includes(expected), expected);
+        assert.strictEqual(pushed, 0);
+    }
+    console.log('PASS  区分无播放器、无法识别 MP4 和续传画质缺失，均不提交下载');
 
     // =========================================================================
     // 场景 6：MediaCenter + aria2 跨页接管原 gid + 识别「exists, but a control file」不报错
@@ -1060,6 +1210,7 @@ function makeWatchHtml(id, title) {
         assert.strictEqual(requests[0].headers, undefined);
         const logs = tab.api.getLog().join('\n');
         assert(logs.includes(expected), logs);
+        if (expected === 'SERVER_FORBIDDEN') assert(logs.includes('HTTP 403（访问被拒绝'));
         assert(!logs.includes('secret123'));
         assert(tab.api.loadQueue().stopped);
     }
@@ -1094,15 +1245,19 @@ function makeWatchHtml(id, title) {
             [200,'Content-Type: text/html',Uint8Array.of(42).buffer],
             [200,'',new TextEncoder().encode('  <!DOCTYPE html><html>').buffer],
             [206,'Content-Range: bytes 0-5/6',new TextEncoder().encode('<html>').buffer],
-            [200,'Content-Type: application/json',new TextEncoder().encode('{}').buffer]
+            [200,'Content-Type: application/json',new TextEncoder().encode('{}').buffer],
+            [403,'',new TextEncoder().encode('Sorry, you have been blocked').buffer,'Cloudflare 已拦截'],
+            [429,'',new ArrayBuffer(0),'请求过于频繁'],
+            [200,'cf-mitigated: challenge',new ArrayBuffer(0),'要求验证']
         ];
-        for (const [status,responseHeaders,response] of tests) {
+        for (const [status,responseHeaders,response,hint] of tests) {
             const t = browserTab({}, {blobs,xhrHandler(req) {
                 setTimeout(()=>req.onload({status,responseHeaders,response}),1);
                 return {abort() {}};
             }});
             const result = await t.api.browserDownload({url:'https://cdn/test.mp4'},{filename:'t.mp4'},'k');
             assert.strictEqual(result.ok,false);
+            if (hint) assert(result.error.includes(hint), result.error);
         }
         assert.strictEqual(blobs.length,0);
         console.log('PASS  空响应和伪装成视频的错误页不会落盘');

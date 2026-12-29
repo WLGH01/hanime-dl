@@ -2,7 +2,7 @@
 
 ## [中文](./README.md) | English
 
-> A Tampermonkey userscript for batch downloading videos from [hanime1.me](https://hanime1.me/) (v1.5.4). Supports aria2 RPC, full author/series download, custom rename rules, cross-page resume, Kodi/Emby/Jellyfin/Plex-compatible NFO metadata export; browser mode supports direct handoff and resumable chunks; experimental: auto-register downloaded videos (local path + metadata) to a self-hosted MediaCenter after aria2 finishes.
+> A Tampermonkey userscript for batch downloading videos from [hanime1.me](https://hanime1.me/) (v1.5.7). Supports aria2 RPC, full author/series download, custom rename rules, cross-page resume, Kodi/Emby/Jellyfin/Plex-compatible NFO metadata export; browser mode supports direct handoff and resumable chunks; experimental: auto-register downloaded videos (local path + metadata) to a self-hosted MediaCenter after aria2 finishes.
 
 **📦 One-click install:** [Install on Greasy Fork](https://greasyfork.org/zh-CN/scripts/592408-hanime1-me-%E6%89%B9%E9%87%8F%E4%B8%8B%E8%BD%BD%E5%B7%A5%E5%85%B7-batch-downloader)
 
@@ -196,7 +196,7 @@ The script has been reviewed and has **no high-risk vulnerabilities**. Key safet
 | Aspect | Description |
 |---|---|
 | No remote code execution | No `eval` / `new Function` / dynamically loaded external scripts; site data cannot inject code |
-| No credential leakage | Cross-origin requests use `GM_xmlhttpRequest` (no cookies), so your hanime1 session is never sent to third parties |
+| Site session | List and detail pages use same-origin `fetch`. The browser attaches applicable cookies automatically. The script does not read them or copy them to aria2 or MediaCenter. Resume queues on the original domain. |
 | Local-only config | Secret/proxy settings are stored via `GM_setValue` **in your own browser**; the source has no hardcoded secrets or personal paths (default secret is empty) |
 | Filename sanitization | `\ / : * ? " < > |` and control characters in titles/author names are replaced, preventing path traversal |
 | Controlled download sources | Video/image URLs only come from hanime1 or `vdownload.hembed.com` |
@@ -222,7 +222,9 @@ The script has been reviewed and has **no high-risk vulnerabilities**. Key safet
 - **Existing queue** — New selections in the same mode are deduplicated and appended without resuming paused tasks. Finish the current queue before collecting another author or series. Clearing the queue discards progress and pending metadata.
 - **Large files in chunk mode**: the whole video is held in memory before being handed to the browser; for very large files (>1GB) prefer aria2 to avoid high memory use
 - **Pushes stopped after navigating**: the queue auto-resumes across pages; if manually stopped, resume via the Tampermonkey menu
-- **Batch download fails with ✗ "failed to fetch info / failed to fetch author videos", but "Download current video" works**: the site's bot protection (Cloudflare) is blocking the extra page fetches the script needs for batch mode — it is not an aria2 or network-config problem, since single-video download only reads the current page. Since v1.4.7 the error message states this directly ("Cloudflare bot protection: IP flagged"). Fix: switch network/VPN node, enable push throttling (5–10s), retry later
+- **Batch requests fail while the current video downloads.** Batch jobs request extra list or detail pages. Check the HTTP status in the download log. If Cloudflare requests verification, complete it in the browser. A generic 403 means access was denied. The script reports an IP ban only for [specific Cloudflare error codes](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/cloudflare-1xxx-errors/error-1006/). For 429, pause and enable throttling before resuming. For 503, try again later. If available, give the site administrator the Ray ID and the time of the error.
+- **The player lists quality options but the batch job finds no video source.** Version 1.5.7 reads both the initial `data-src` and the `src` set after player initialization. Refresh the list page after updating. HTTP 403 indicates a separate request denial.
+- **Which client makes the request?** The browser uses same-origin `fetch` for batch list and detail pages. The script uses `GM_xmlhttpRequest` for resumable video chunks. Browser-only mode uses `GM_download` to hand the file to the browser. In aria2 mode, the script sends the URL, browser User-Agent and site Referer over RPC. aria2 retrieves the file independently. The script does not forward browser cookies to aria2. The proxy setting applies only to aria2 file transfers. None of these paths calls curl.
 - **Worried about rate limiting**: enable push throttling with a 5–10s interval
 
 ---
